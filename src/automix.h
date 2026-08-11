@@ -100,9 +100,15 @@ private:
     int m_n = 0;
     double m_blockMs = 10.0;
     bool m_enabled = true;
-    double m_thresholdDb = 9.0;
+    // 9 dB was the first guess and it is wrong: measured against eight
+    // simultaneous talkers at differing levels it gated out legitimate quieter
+    // speakers, dropping one channel's mean confidence from 0.61 to 0.21.
+    // Real bleed from a neighbouring mic sits 15-25 dB below the direct
+    // signal, so the threshold has to sit inside that gap, not below it.
+    double m_thresholdDb = 15.0;
     double m_hysteresisDb = 3.0;
-    double m_holdMs = 400.0;
+    // Long enough to ride through the gap between words in one sentence.
+    double m_holdMs = 600.0;
     double m_floorDb = -50.0;
     std::vector<double> m_env;
     std::vector<char> m_open;

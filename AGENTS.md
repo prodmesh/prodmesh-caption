@@ -69,7 +69,19 @@ much of which is wrong on these points.
   Xcode. CMake supports Swift on the **Ninja generator only**, and its Ninja
   path finds `swiftc` on PATH without calling `xcrun`.
 - **PortAudio 19.7.0 works correctly on macOS 26**, including 16 discrete
-  non-interleaved channels from a Pro Tools Audio Bridge.
+  non-interleaved channels from a Pro Tools Audio Bridge. Discrete channel
+  mapping verified 32/32 with zero crosstalk by tone loopback.
+- **A speaker who never pauses never produces a final result.** The engine
+  endpoints on silence, so a channel fed continuous speech emitted 105 partials
+  and zero finals in 22 s while its neighbours finalised normally. The pipeline
+  force-commits after `CapturePipeline::kMaxUtteranceMs`. Without that, the most
+  talkative speaker in the room is the one whose captions never appear.
+- **The cross-channel gate threshold must sit inside the bleed gap.** 9 dB gated
+  out legitimate quieter speakers (one channel's mean confidence fell from 0.61
+  to 0.21); real bleed sits 15-25 dB down, so the default is now 15 dB. NOTE
+  this was tuned against a synthetic rig with no actual bleed in it — it can
+  show the gate doing harm but cannot show it doing good. Retune against real
+  room audio before trusting it.
 
 ## Gotchas (each of these has burned real time)
 
@@ -95,6 +107,17 @@ much of which is wrong on these points.
   breaks and the app records silence.
 - **Qt stylesheets**: do NOT add QSS box rules (background/border) to
   QComboBox/QSpinBox — any box rule suppresses Fusion's native arrow glyphs.
+- **Linking the Swift archive makes CMake pick swiftc as the linker driver for
+  the whole executable**, and swiftc rejects the `-Wl,-u,...` flag Qt passes for
+  its permission plugins. `LINKER_LANGUAGE CXX` on the `caption` target forces
+  the C++ driver back. Symptom: `error: unknown argument:
+  '-Wl,-u,_QDarwinMicrophonePermissionRequest'`.
+- **Swift functions exported with `@_cdecl` must not share a name with the C
+  declaration** in the imported header, or the Swift side is an invalid
+  redeclaration. Hence `shim_pmc_open` exporting the symbol `pmc_open`.
+- **Taking an NSLock directly inside an `async` function is an error in the
+  Swift 6 language mode.** Put the locking in a synchronous method and call
+  that from the async context (see `Session.beginResult`).
 
 ## Conventions
 

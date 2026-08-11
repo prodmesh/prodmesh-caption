@@ -21,7 +21,7 @@ endif()
 qt_add_executable(caption
     src/main.cpp
     src/ring.h src/resample.h src/automix.h src/channels.h src/audio.h
-    src/stt.h src/stt_null.h src/transcript.h)
+    src/stt.h src/stt_null.h src/stt_apple.h src/pipeline.h src/transcript.h)
 
 target_include_directories(caption PRIVATE ${PORTAUDIO_INCLUDE_DIR})
 target_link_libraries(caption PRIVATE
@@ -35,9 +35,40 @@ if(WIN32)
 endif()
 
 if(APPLE)
+    # Apple SpeechAnalyzer shim. CMake cannot compile Swift and C++ in the same
+    # target, so this is a separate STATIC library — static specifically so
+    # macdeployqt has nothing extra to do and there is no dylib to re-sign.
+    #
+    # Swift is supported only by the Ninja and Xcode generators (build.sh forces
+    # Ninja). The Ninja path resolves swiftc from PATH without calling xcrun, so
+    # Command Line Tools alone are enough — verified, no full Xcode required.
+    enable_language(Swift)
+    add_library(pmcaption_speech STATIC swift/SpeechShim.swift)
+    set_target_properties(pmcaption_speech PROPERTIES
+        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    # The C header is imported as a bridging header rather than regenerated:
+    # @_cdecl symbols never appear in -emit-objc-header output, so the header
+    # is the contract of record and both sides read the same file.
+    target_compile_options(pmcaption_speech PRIVATE
+        "SHELL:-import-objc-header ${CMAKE_CURRENT_SOURCE_DIR}/swift/include/pmcaption_speech.h")
+
+    target_include_directories(caption PRIVATE swift/include)
     target_link_libraries(caption PRIVATE
+        pmcaption_speech
         "-framework CoreAudio" "-framework AudioToolbox"
-        "-framework AudioUnit" "-framework CoreServices")
+        "-framework AudioUnit" "-framework CoreServices"
+        "-framework Speech" "-framework AVFoundation" "-framework CoreMedia")
+    target_compile_definitions(caption PRIVATE PMC_HAVE_APPLE_STT=1)
+
+    # Linking a Swift archive makes CMake choose swiftc as the linker driver for
+    # the whole executable, and swiftc rejects the -Wl,-u,... flag Qt passes for
+    # its permission plugins. Force the C++ driver back. The Swift runtime still
+    # resolves: it ships with macOS, and the archive carries LC_LINKER_OPTION
+    # autolink hints — the explicit -L is belt and braces if a future toolchain
+    # drops those.
+    set_target_properties(caption PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_options(caption PRIVATE
+        "-L${CMAKE_OSX_SYSROOT}/usr/lib/swift")
 
     set_target_properties(caption PROPERTIES
         MACOSX_BUNDLE TRUE

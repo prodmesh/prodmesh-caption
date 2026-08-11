@@ -14,13 +14,17 @@
 #include <cstring>
 #include <vector>
 
+#include <QDateTime>
+#include <QTime>
 #include <QTimer>
 
 #include "audio.h"
 #include "automix.h"
 #include "channels.h"
 #include "resample.h"
+#include "pipeline.h"
 #include "ring.h"
+#include "stt_apple.h"
 #include "stt_null.h"
 #include "transcript.h"
 
@@ -180,7 +184,7 @@ static int automixSelftest() {
     std::printf("Automixer\n");
     Automixer am;
     am.configure(4, 10.0);
-    am.setThresholdDb(9.0);
+    am.setThresholdDb(15.0);
     am.setHoldMs(100.0);
 
     // ch0 at -10 dBFS, the rest are -20 dB of bleed from it.
@@ -213,14 +217,15 @@ static int automixSelftest() {
     // must keep transitions rare, or utterances get chopped into fragments.
     Automixer am3;
     am3.configure(2, 10.0);
-    am3.setThresholdDb(9.0);
+    am3.setThresholdDb(15.0);
     am3.setHysteresisDb(3.0);
     am3.setHoldMs(200.0);
     int transitions = 0;
     bool prev = false;
     for (int i = 0; i < 400; ++i) {
-        // ch1 alternates between 8 dB and 10 dB below ch0, straddling the line.
-        const float lvl = (i % 2 == 0) ? 0.126f : 0.100f;
+        // ch1 alternates between 14 dB and 16 dB below ch0, straddling the
+        // threshold — the case that chatters without hysteresis and hold.
+        const float lvl = (i % 2 == 0) ? 0.0631f : 0.0501f;
         float v[2] = {0.316f, lvl};
         am3.process(v, 2);
         if (i > 20) {
@@ -538,6 +543,141 @@ static int meterMode(int argc, char **argv, int devIndex, const QString &chSpec,
     return rc;
 }
 
+// Captures and transcribes for `seconds`, printing a dense log line per final
+// utterance and a live in-flight line per speaking channel — the same shape the
+// GUI will render, so this proves the whole pipeline before any UI exists.
+static int transcribeMode(int argc, char **argv, int devIndex,
+                          const QString &chSpec, int seconds) {
+    QGuiApplication app(argc, argv);
+    QGuiApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
+
+    const auto devs = AudioEngine::devices(true);
+    const AudioDeviceInfo *dev = nullptr;
+    for (const auto &d : devs)
+        if (d.index == devIndex)
+            dev = &d;
+    if (!dev) {
+        std::printf("no input device with index %d (try --devices)\n", devIndex);
+        return 1;
+    }
+
+    ChannelSet set;
+    set.resize(dev->maxInputChannels);
+    const QStringList devNames =
+        AudioEngine::channelNames(dev->name, dev->maxInputChannels);
+    for (int c : parseChannels(chSpec, dev->maxInputChannels)) {
+        if (c < 0 || c >= set.size())
+            continue;
+        set.all()[size_t(c)].enabled = true;
+        set.all()[size_t(c)].name = QStringLiteral("Ch %1").arg(c + 1);
+        set.all()[size_t(c)].color = set.nextColor();
+        if (c < devNames.size())
+            set.all()[size_t(c)].deviceChannel = devNames[c];
+    }
+    if (set.enabledCount() == 0) {
+        std::printf("no channels selected\n");
+        return 1;
+    }
+
+    static CapturePipeline pipe;
+    static TranscriptStore store;
+    store.setLimits(2000, 2000);
+
+#if defined(PMC_HAVE_APPLE_STT)
+    auto backend = std::make_unique<AppleBackend>();
+#else
+    auto backend = std::make_unique<NullBackend>();
+#endif
+    QString why;
+    if (!backend->available(&why)) {
+        std::printf("backend unavailable: %s\n", why.toUtf8().constData());
+        return 1;
+    }
+    std::printf("backend: %s\n", backend->displayName().toUtf8().constData());
+    pipe.setBackend(std::move(backend));
+
+    static std::map<int, int> partialCount;
+    pipe.onSegment = [&](const SttSegment &s) {
+        const Utterance u = store.add(s);
+        if (!s.isFinal) {
+            ++partialCount[s.channel];
+            return;
+        }
+        const ChannelConfig *cc = set.byIndex(s.channel);
+        const QString who = cc ? cc->displayName() : QStringLiteral("?");
+        const QTime t = QDateTime::fromMSecsSinceEpoch(u.wallMs).time();
+        std::printf("%s  %-10s  %s%s\n",
+                    t.toString(QStringLiteral("HH:mm:ss")).toUtf8().constData(),
+                    who.toUtf8().constData(), s.text.toUtf8().constData(),
+                    s.confidence >= 0.0
+                        ? QStringLiteral("   [%1]")
+                              .arg(s.confidence, 0, 'f', 2).toUtf8().constData()
+                        : "");
+    };
+    pipe.onState = [&](int ch, SttState st, const QString &detail) {
+        if (st == SttState::Degraded || st == SttState::Failed)
+            std::printf("!! ch %d %s: %s\n", ch + 1, sttStateName(st),
+                        detail.toUtf8().constData());
+    };
+
+    // PMCAPTION_GATE=off disables the cross-channel gate, so its effect on
+    // transcript quality can be measured rather than assumed.
+    if (const char *g = std::getenv("PMCAPTION_GATE"))
+        if (std::strcmp(g, "off") == 0) {
+            pipe.automix().setEnabled(false);
+            std::printf("cross-channel gate: DISABLED\n");
+        }
+    if (const char *t = std::getenv("PMCAPTION_GATE_DB"))
+        pipe.automix().setThresholdDb(std::atof(t));
+
+    SttOptions opts;
+    opts.sampleRate = CapturePipeline::kSttRate;
+    QString err;
+    std::printf("preparing model (first run may download) ...\n");
+    if (!pipe.start(*dev, set, opts, &err)) {
+        std::printf("START FAILED: %s\n", err.toUtf8().constData());
+        return 2;
+    }
+    std::printf("listening on %d channel(s) for %d s\n\n",
+                set.enabledCount(), seconds);
+
+    auto *tick = new QTimer(&app);
+    QObject::connect(tick, &QTimer::timeout, [] { pipe.tick(); });
+    tick->start(int(CapturePipeline::kTickMs));
+
+    QTimer::singleShot(seconds * 1000, &app, [&] {
+        std::printf("\n--- summary ---\n");
+        std::printf("  %-5s %9s %8s %8s %7s %s\n", "ch", "partials", "finals",
+                    "meanConf", "level", "gate");
+        for (size_t i = 0; i < pipe.channels().size(); ++i) {
+            const int ch = pipe.channels()[i];
+            int n = 0;
+            double conf = 0.0;
+            int confN = 0;
+            for (const auto &u : store.lines())
+                if (u.channel == ch) {
+                    ++n;
+                    if (u.confidence >= 0.0) {
+                        conf += u.confidence;
+                        ++confN;
+                    }
+                }
+            std::printf("  %-5d %9d %8d %8s %7.1f %s\n", ch + 1,
+                        partialCount[ch], n,
+                        confN ? QStringLiteral("%1").arg(conf / confN, 0, 'f', 2)
+                                    .toUtf8().constData()
+                              : "  --  ",
+                        pipe.levelDb(i), pipe.isOpen(i) ? "open" : "closed");
+        }
+        std::printf("  %d final line(s) total\n", int(store.lines().size()));
+        pipe.stop();
+        QCoreApplication::quit();
+    });
+
+    app.exec();
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 
 class MainWindow : public QMainWindow {
@@ -566,6 +706,13 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--devices") == 0)
             return listDevices();
+        if (std::strcmp(argv[i], "--transcribe") == 0) {
+            const int dev = (i + 1 < argc) ? std::atoi(argv[i + 1]) : -1;
+            const QString chs = (i + 2 < argc) ? QString::fromUtf8(argv[i + 2])
+                                               : QStringLiteral("all");
+            const int secs = (i + 3 < argc) ? std::atoi(argv[i + 3]) : 20;
+            return transcribeMode(argc, argv, dev, chs, secs);
+        }
         if (std::strcmp(argv[i], "--meter") == 0) {
             // --meter <deviceIndex> [channels] [seconds]
             const int dev = (i + 1 < argc) ? std::atoi(argv[i + 1]) : -1;
