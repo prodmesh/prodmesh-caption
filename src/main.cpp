@@ -1,0 +1,408 @@
+// ProdMesh Caption — multi-channel live captioning.
+//
+// `--selftest` is checked before any Q*Application is constructed so the tests
+// run headlessly in CI with no display and no audio device.
+#include <QApplication>
+#include <QGuiApplication>
+#include <QLabel>
+#include <QMainWindow>
+#include <QSettings>
+#include <QVBoxLayout>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "automix.h"
+#include "channels.h"
+#include "resample.h"
+#include "ring.h"
+#include "stt_null.h"
+#include "transcript.h"
+
+// ---------------------------------------------------------------------------
+// Selftest
+// ---------------------------------------------------------------------------
+
+static int g_fail = 0;
+
+static void check(bool ok, const char *what, double got, double want) {
+    std::printf("  %-46s got %10.4f  want %10.4f  %s\n", what, got, want,
+                ok ? "ok" : "FAIL");
+    if (!ok)
+        ++g_fail;
+}
+
+static void checkb(bool ok, const char *what) {
+    std::printf("  %-46s %s\n", what, ok ? "ok" : "FAIL");
+    if (!ok)
+        ++g_fail;
+}
+
+static bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
+
+static int ringSelftest() {
+    std::printf("ChannelRing\n");
+    ChannelRing r(1024);  // power of two
+    checkb(r.capacity() == 1024, "capacity rounds to power of two");
+
+    std::vector<float> in(300), out(300);
+    for (int i = 0; i < 300; ++i)
+        in[size_t(i)] = float(i);
+    r.write(in.data(), 300);
+    checkb(r.available() == 300, "available after write");
+    checkb(r.read(out.data(), 300) == 300, "read returns all frames");
+    checkb(out[0] == 0.0f && out[299] == 299.0f, "read preserves values/order");
+    checkb(r.available() == 0, "drained");
+
+    // Pre-roll: rewind and re-read audio already consumed. This is what keeps
+    // a VAD gate from clipping word onsets.
+    const int back = r.rewind(100);
+    checkb(back == 100, "rewind 100 frames");
+    checkb(r.read(out.data(), 100) == 100, "re-read after rewind");
+    checkb(out[0] == 200.0f, "rewound data is the right 100 frames");
+
+    // Wraparound: write more than capacity in several blocks.
+    ChannelRing r2(256);
+    std::vector<float> blk(100);
+    for (int b = 0; b < 5; ++b) {
+        for (int i = 0; i < 100; ++i)
+            blk[size_t(i)] = float(b * 100 + i);
+        r2.write(blk.data(), 100);
+    }
+    // 500 written into a 256 ring with no reads: the oldest 244 are gone.
+    std::vector<float> o2(256);
+    const int got = r2.read(o2.data(), 256);
+    checkb(got == 256, "overrun read returns capacity");
+    checkb(r2.overruns() == 1, "overrun counted");
+    checkb(o2[0] == 244.0f, "overrun skips to oldest resident frame");
+
+    // Rewind must not walk past the oldest resident frame.
+    ChannelRing r3(256);
+    r3.write(blk.data(), 100);
+    std::vector<float> o3(100);
+    r3.read(o3.data(), 100);
+    checkb(r3.rewind(9999) == 100, "rewind clamps to resident history");
+    return 0;
+}
+
+static int resampleSelftest() {
+    std::printf("Resampler 48k -> 16k\n");
+    Resampler rs;
+    rs.configure(48000.0, 16000.0);
+
+    // 1 kHz at amplitude 0.5 must survive: RMS 0.3536, frequency unchanged.
+    const int n = 48000;
+    std::vector<float> in(static_cast<size_t>(n), 0.0f);
+    for (int i = 0; i < n; ++i)
+        in[size_t(i)] = 0.5f * float(std::sin(2.0 * M_PI * 1000.0 * i / 48000.0));
+    std::vector<float> out;
+    out.reserve(size_t(rs.maxOut(n)));
+    rs.process(in.data(), n, out);
+
+    check(near(double(out.size()), 16000.0, 40.0), "output length ~= 1 s at 16k",
+          double(out.size()), 16000.0);
+
+    // Skip the filter warm-up before measuring.
+    double sum = 0.0;
+    int zc = 0;
+    const int start = 200, stop = int(out.size()) - 200;
+    for (int i = start; i < stop; ++i) {
+        sum += double(out[size_t(i)]) * double(out[size_t(i)]);
+        if (i > start && ((out[size_t(i - 1)] < 0.0f) != (out[size_t(i)] < 0.0f)))
+            ++zc;
+    }
+    const int nm = stop - start;
+    const double rms = std::sqrt(sum / nm);
+    check(near(rms, 0.35355, 0.02), "1 kHz passband RMS preserved", rms, 0.35355);
+    const double freq = double(zc) * 16000.0 / (2.0 * nm);
+    check(near(freq, 1000.0, 5.0), "1 kHz frequency preserved", freq, 1000.0);
+
+    // 10 kHz is above the 8 kHz output Nyquist. Without anti-aliasing it would
+    // fold to 6 kHz and land in the middle of the speech band.
+    Resampler rs2;
+    rs2.configure(48000.0, 16000.0);
+    for (int i = 0; i < n; ++i)
+        in[size_t(i)] = 0.5f * float(std::sin(2.0 * M_PI * 10000.0 * i / 48000.0));
+    std::vector<float> out2;
+    rs2.process(in.data(), n, out2);
+    double s2 = 0.0;
+    for (int i = 200; i < int(out2.size()) - 200; ++i)
+        s2 += double(out2[size_t(i)]) * double(out2[size_t(i)]);
+    const double rms2 = std::sqrt(s2 / std::max(1, int(out2.size()) - 400));
+    const double attenDb = 20.0 * std::log10(0.35355 / std::max(rms2, 1e-12));
+    check(attenDb > 25.0, "10 kHz alias rejected (dB down)", attenDb, 25.0);
+
+    // Block-boundary continuity: same signal in small blocks must match.
+    Resampler a, b;
+    a.configure(48000.0, 16000.0);
+    b.configure(48000.0, 16000.0);
+    for (int i = 0; i < n; ++i)
+        in[size_t(i)] = 0.5f * float(std::sin(2.0 * M_PI * 1000.0 * i / 48000.0));
+    std::vector<float> whole, pieces;
+    a.process(in.data(), n, whole);
+    for (int off = 0; off < n; off += 137)  // deliberately not a nice divisor
+        b.process(in.data() + off, std::min(137, n - off), pieces);
+    double maxDiff = 0.0;
+    const int cmp = std::min(whole.size(), pieces.size());
+    for (int i = 0; i < cmp; ++i)
+        maxDiff = std::max(maxDiff, std::fabs(double(whole[size_t(i)])
+                                              - double(pieces[size_t(i)])));
+    check(maxDiff < 1e-5, "block-split output matches single block", maxDiff, 0.0);
+
+    // 44.1 kHz is the non-integer ratio that a naive decimator gets wrong.
+    Resampler rs3;
+    rs3.configure(44100.0, 16000.0);
+    std::vector<float> in3(44100);
+    for (int i = 0; i < 44100; ++i)
+        in3[size_t(i)] = 0.5f * float(std::sin(2.0 * M_PI * 1000.0 * i / 44100.0));
+    std::vector<float> out3;
+    rs3.process(in3.data(), 44100, out3);
+    check(near(double(out3.size()), 16000.0, 40.0), "44.1k -> 16k length",
+          double(out3.size()), 16000.0);
+    double s3 = 0.0;
+    for (int i = 200; i < int(out3.size()) - 200; ++i)
+        s3 += double(out3[size_t(i)]) * double(out3[size_t(i)]);
+    const double rms3 = std::sqrt(s3 / std::max(1, int(out3.size()) - 400));
+    check(near(rms3, 0.35355, 0.02), "44.1k -> 16k RMS preserved", rms3, 0.35355);
+    return 0;
+}
+
+static int automixSelftest() {
+    std::printf("Automixer\n");
+    Automixer am;
+    am.configure(4, 10.0);
+    am.setThresholdDb(9.0);
+    am.setHoldMs(100.0);
+
+    // ch0 at -10 dBFS, the rest are -20 dB of bleed from it.
+    float rms[4] = {0.316f, 0.0316f, 0.0316f, 0.0316f};
+    for (int i = 0; i < 100; ++i)
+        am.process(rms, 4);
+    checkb(am.isOpen(0), "loud channel opens");
+    checkb(!am.isOpen(1) && !am.isOpen(2) && !am.isOpen(3),
+           "bleed channels stay closed");
+    check(near(am.levelDb(0), -10.0, 0.5), "envelope tracks level dB",
+          am.levelDb(0), -10.0);
+
+    // Two genuine talkers at similar level must both open.
+    float two[4] = {0.316f, 0.251f, 0.0316f, 0.0316f};  // -10 and -12 dBFS
+    for (int i = 0; i < 100; ++i)
+        am.process(two, 4);
+    checkb(am.isOpen(0) && am.isOpen(1), "two close talkers both open");
+    checkb(!am.isOpen(2) && !am.isOpen(3), "quiet channels still closed");
+
+    // Everything below the absolute floor: nothing opens, even though one
+    // channel is still the "loudest".
+    Automixer am2;
+    am2.configure(4, 10.0);
+    float quiet[4] = {0.0005f, 0.0002f, 0.0002f, 0.0002f};  // ~-66 dBFS
+    for (int i = 0; i < 100; ++i)
+        am2.process(quiet, 4);
+    checkb(!am2.isOpen(0), "absolute floor blocks a silent room");
+
+    // Chatter: oscillate ch1 right around the threshold. Hysteresis plus hold
+    // must keep transitions rare, or utterances get chopped into fragments.
+    Automixer am3;
+    am3.configure(2, 10.0);
+    am3.setThresholdDb(9.0);
+    am3.setHysteresisDb(3.0);
+    am3.setHoldMs(200.0);
+    int transitions = 0;
+    bool prev = false;
+    for (int i = 0; i < 400; ++i) {
+        // ch1 alternates between 8 dB and 10 dB below ch0, straddling the line.
+        const float lvl = (i % 2 == 0) ? 0.126f : 0.100f;
+        float v[2] = {0.316f, lvl};
+        am3.process(v, 2);
+        if (i > 20) {
+            if (am3.isOpen(1) != prev)
+                ++transitions;
+            prev = am3.isOpen(1);
+        } else {
+            prev = am3.isOpen(1);
+        }
+    }
+    check(transitions <= 2, "no chatter when straddling the threshold",
+          double(transitions), 0.0);
+
+    // Disabled means transcribe everything.
+    Automixer am4;
+    am4.configure(4, 10.0);
+    am4.setEnabled(false);
+    for (int i = 0; i < 20; ++i)
+        am4.process(rms, 4);
+    checkb(am4.isOpen(0) && am4.isOpen(3), "disabled gate opens all channels");
+    return 0;
+}
+
+static int transcriptSelftest() {
+    std::printf("TranscriptStore\n");
+    TranscriptStore ts;
+    ts.setLimits(100, 100);
+    ts.setChannelEpoch(3, 1765400000000LL);
+
+    NullBackend nb;
+    std::vector<Utterance> seen;
+    nb.onSegment = [&](const SttSegment &s) { seen.push_back(ts.add(s)); };
+
+    nb.emitSegment(3, "and so we", false);
+    nb.emitSegment(3, "and so we come", false);
+    checkb(ts.lines().empty(), "partials do not enter the scrollback");
+    checkb(ts.inflight().count(3) == 1, "partial held in flight");
+    nb.emitSegment(3, "And so we come to the reading.", true);
+    checkb(ts.lines().size() == 1, "final appended to scrollback");
+    checkb(ts.inflight().count(3) == 0, "final clears the in-flight partial");
+
+    bool monotonic = true;
+    for (size_t i = 1; i < seen.size(); ++i)
+        if (seen[i].seq <= seen[i - 1].seq)
+            monotonic = false;
+    checkb(monotonic, "seq strictly increases");
+    checkb(seen[0].utt == seen[2].utt, "partials share the final's utt id");
+    checkb(seen[2].wallMs == 1765400000000LL, "wall time from channel epoch");
+
+    // An older rev arriving late must not clobber a newer partial.
+    SttSegment old;
+    old.channel = 3;
+    old.utt = 1;
+    old.rev = 0;
+    old.text = "stale";
+    SttSegment fresh = old;
+    fresh.rev = 5;
+    fresh.text = "fresh";
+    ts.add(fresh);
+    ts.add(old);
+    checkb(ts.inflight().at(3).text == QStringLiteral("fresh"),
+           "late older rev does not overwrite newer partial");
+
+    // Replay.
+    const quint64 mark = ts.seq();
+    nb.emitSegment(4, "hello", true);
+    nb.emitSegment(5, "world", true);
+    bool trunc = false;
+    const auto rep = ts.replaySince(mark, &trunc);
+    checkb(rep.size() == 2, "replaySince returns only newer records");
+    checkb(!trunc, "replay not truncated when in range");
+
+    // Ring eviction: ask for a seq older than the ring still holds.
+    TranscriptStore small;
+    small.setLimits(16, 16);
+    NullBackend nb2;
+    nb2.onSegment = [&](const SttSegment &s) { small.add(s); };
+    for (int i = 0; i < 60; ++i)
+        nb2.emitSegment(1, QStringLiteral("line %1").arg(i), true);
+    bool trunc2 = false;
+    small.replaySince(1, &trunc2);
+    checkb(trunc2, "replay reports truncation when history evicted");
+    checkb(int(small.lines().size()) == 16, "scrollback trimmed to limit");
+    return 0;
+}
+
+static int channelsSelftest() {
+    std::printf("ChannelSet\n");
+    ChannelSet cs;
+    cs.resize(8);
+    checkb(cs.size() == 8, "resize creates 8 channels");
+    checkb(cs.all()[5].index == 5, "indices assigned on grow");
+
+    cs.all()[2].enabled = true;
+    cs.all()[2].name = QStringLiteral("Pastor Dave");
+    cs.all()[2].color = QColor("#e0603a");
+    cs.all()[2].deviceChannel = QStringLiteral("Input 3");
+    cs.all()[6].enabled = true;
+    cs.all()[6].name = QStringLiteral("Lectern");
+    cs.all()[6].color = cs.nextColor();
+    checkb(cs.enabledCount() == 2, "enabled count");
+    checkb(cs.all()[6].color != cs.all()[2].color, "nextColor avoids collision");
+
+    QSettings st(QStringLiteral("ProdMesh"), QStringLiteral("CaptionSelftest"));
+    st.clear();
+    cs.save(st, QStringLiteral("Pro Tools Audio Bridge 16"));
+    ChannelSet back;
+    back.load(st, QStringLiteral("Pro Tools Audio Bridge 16"));
+    checkb(back.size() == 8, "round-trip preserves channel count");
+    checkb(back.all()[2].name == QStringLiteral("Pastor Dave"),
+           "round-trip preserves name");
+    checkb(back.all()[2].color == QColor("#e0603a"),
+           "round-trip preserves color");
+    checkb(back.all()[2].enabled && !back.all()[3].enabled,
+           "round-trip preserves enabled flags");
+
+    // A different device must not inherit the first device's assignment.
+    ChannelSet other;
+    other.load(st, QStringLiteral("MacBook Pro Microphone"));
+    checkb(other.size() == 0, "config is per-device, not global");
+
+    // Aggregate-device drift: the channel our speaker sat on now reports a
+    // different name, which silently renames speakers if we do not catch it.
+    QStringList now;
+    for (int i = 0; i < 8; ++i)
+        now << QStringLiteral("Input %1").arg(i + 1);
+    checkb(back.driftWarnings(now).isEmpty(), "no drift when names match");
+    now[2] = QStringLiteral("Dante Rx 7");
+    checkb(back.driftWarnings(now).size() == 1, "drift detected and reported");
+
+    st.clear();
+    return 0;
+}
+
+static int selftest() {
+    std::printf("ProdMesh Caption %s selftest\n\n", APP_VERSION);
+    ringSelftest();
+    resampleSelftest();
+    automixSelftest();
+    transcriptSelftest();
+    channelsSelftest();
+    std::printf("\n%s\n", g_fail == 0 ? "PASS" : "FAIL");
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+
+class MainWindow : public QMainWindow {
+public:
+    MainWindow() {
+        setWindowTitle(QStringLiteral("ProdMesh Caption %1").arg(APP_VERSION));
+        resize(1100, 700);
+        auto *central = new QWidget;
+        auto *lay = new QVBoxLayout(central);
+        auto *lbl = new QLabel(
+            QStringLiteral("Capture, transcription and the transcript view "
+                           "land in M2-M4.\nRun --selftest to exercise the "
+                           "core."));
+        lbl->setAlignment(Qt::AlignCenter);
+        lay->addWidget(lbl);
+        setCentralWidget(central);
+    }
+};
+
+int main(int argc, char **argv) {
+    // Before any Q*Application: the selftest must run with no display.
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--selftest") == 0)
+            return selftest();
+
+    bool headless = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--headless") == 0)
+            headless = true;
+
+    if (headless) {
+        // QGuiApplication, not QCoreApplication: device enumeration and the
+        // audio stack still want a GUI application on macOS even with no window.
+        QGuiApplication app(argc, argv);
+        QGuiApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
+        std::printf("headless mode: capture/API land in M2/M5\n");
+        return 0;
+    }
+
+    QApplication app(argc, argv);
+    QApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
+    QApplication::setOrganizationName(QStringLiteral("ProdMesh"));
+    QApplication::setStyle(QStringLiteral("Fusion"));
+    MainWindow w;
+    w.show();
+    return app.exec();
+}
