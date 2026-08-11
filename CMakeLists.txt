@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ProdMeshCaption VERSION 0.1.0 LANGUAGES CXX)
+project(ProdMeshCaption VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,7 +20,7 @@ endif()
 
 qt_add_executable(caption
     src/main.cpp
-    src/ring.h src/resample.h src/automix.h src/channels.h
+    src/ring.h src/resample.h src/automix.h src/channels.h src/audio.h
     src/stt.h src/stt_null.h src/transcript.h)
 
 target_include_directories(caption PRIVATE ${PORTAUDIO_INCLUDE_DIR})
@@ -44,4 +44,14 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/macos/Info.plist.in"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
+endif()
+
+# Dev-only test rig: plays a synthetic multi-channel "virtual soundcheck" out
+# to a loopback device so the capture path can be exercised without a console.
+# Never built by CI, never shipped.
+if(APPLE)
+    add_executable(soundcheck EXCLUDE_FROM_ALL tools/soundcheck.c)
+    set_target_properties(soundcheck PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_link_libraries(soundcheck PRIVATE
+        "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
 endif()

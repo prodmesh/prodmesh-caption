@@ -14,6 +14,9 @@
 #include <cstring>
 #include <vector>
 
+#include <QTimer>
+
+#include "audio.h"
 #include "automix.h"
 #include "channels.h"
 #include "resample.h"
@@ -41,6 +44,10 @@ static void checkb(bool ok, const char *what) {
 }
 
 static bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol; }
+
+// 1-based channel spec: "1,3,5-8" or "all". Declared here so the selftest can
+// reach it; used by the --meter CLI below.
+static std::vector<int> parseChannels(const QString &spec, int max);
 
 static int ringSelftest() {
     std::printf("ChannelRing\n");
@@ -348,6 +355,33 @@ static int channelsSelftest() {
     return 0;
 }
 
+static int audioSelftest() {
+    std::printf("Audio\n");
+    // Channel specs are typed by an operator under time pressure; the parser
+    // is the difference between "ch 5-8" and silently capturing nothing.
+    const auto a = parseChannels(QStringLiteral("1,3,5-8"), 16);
+    checkb(a.size() == 6, "parse '1,3,5-8' yields 6 channels");
+    checkb(a[0] == 0 && a[1] == 2, "1-based spec converts to 0-based");
+    checkb(a[2] == 4 && a[5] == 7, "inclusive range endpoints");
+    const auto b = parseChannels(QStringLiteral("all"), 4);
+    checkb(b.size() == 4 && b[3] == 3, "'all' expands to the device width");
+    const auto c = parseChannels(QStringLiteral("ALL"), 3);
+    checkb(c.size() == 3, "'all' is case-insensitive");
+    checkb(parseChannels(QStringLiteral(""), 8).empty(), "empty spec is empty");
+
+    // Enumeration must be safe with no device present and must never bind —
+    // binding is what can wedge the CoreAudio HAL.
+    const auto devs = AudioEngine::devices(true);
+    std::printf("  %-46s %d input device(s)\n", "enumeration completed",
+                int(devs.size()));
+    bool sane = true;
+    for (const auto &d : devs)
+        if (d.maxInputChannels <= 0 || d.name.isEmpty())
+            sane = false;
+    checkb(sane, "every enumerated device has a name and inputs");
+    return 0;
+}
+
 static int selftest() {
     std::printf("ProdMesh Caption %s selftest\n\n", APP_VERSION);
     ringSelftest();
@@ -355,8 +389,153 @@ static int selftest() {
     automixSelftest();
     transcriptSelftest();
     channelsSelftest();
+    audioSelftest();
     std::printf("\n%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// CLI diagnostics. These exist because the failure modes in this domain are
+// environmental, not logical: a device that enumerates but will not bind, or
+// binds but never clocks, or clocks but delivers silence. Being able to ask
+// the shipping binary "what do you see?" is worth far more here than a log.
+// ---------------------------------------------------------------------------
+
+static int listDevices() {
+    const auto devs = AudioEngine::devices(true);
+    std::printf("%-4s %-44s %5s %9s %8s\n", "idx", "name", "in", "rate", "lat_ms");
+    for (const auto &d : devs)
+        std::printf("%-4d %-44.44s %5d %9.0f %8.1f%s\n", d.index,
+                    d.name.toUtf8().constData(), d.maxInputChannels,
+                    d.defaultSampleRate, d.lowInputLatency * 1000.0,
+                    d.isDefaultInput ? "  (default)" : "");
+    std::printf("\n%d input device(s)\n", int(devs.size()));
+    return 0;
+}
+
+static std::vector<int> parseChannels(const QString &spec, int max) {
+    std::vector<int> out;
+    if (spec.compare(QStringLiteral("all"), Qt::CaseInsensitive) == 0) {
+        for (int i = 0; i < max; ++i)
+            out.push_back(i);
+        return out;
+    }
+    for (const QString &part : spec.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        const int dash = part.indexOf(QLatin1Char('-'));
+        if (dash > 0) {
+            const int a = part.left(dash).toInt(), b = part.mid(dash + 1).toInt();
+            for (int i = a; i <= b; ++i)
+                out.push_back(i - 1);
+        } else {
+            out.push_back(part.toInt() - 1);
+        }
+    }
+    return out;
+}
+
+static int meterMode(int argc, char **argv, int devIndex, const QString &chSpec,
+                     int seconds) {
+    QGuiApplication app(argc, argv);
+    QGuiApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
+
+    const auto devs = AudioEngine::devices(true);
+    const AudioDeviceInfo *dev = nullptr;
+    for (const auto &d : devs)
+        if (d.index == devIndex)
+            dev = &d;
+    if (!dev) {
+        std::printf("no input device with index %d (try --devices)\n", devIndex);
+        return 1;
+    }
+    const std::vector<int> chans = parseChannels(chSpec, dev->maxInputChannels);
+    if (chans.empty()) {
+        std::printf("no channels selected\n");
+        return 1;
+    }
+
+    std::printf("device : %s (%d input channels @ %.0f Hz)\n",
+                dev->name.toUtf8().constData(), dev->maxInputChannels,
+                dev->defaultSampleRate);
+    const QStringList names =
+        AudioEngine::channelNames(dev->name, dev->maxInputChannels);
+    std::printf("channels: ");
+    for (int c : chans) {
+        const QString n = c < names.size() ? names[c] : QString();
+        std::printf("%d%s ", c + 1,
+                    n.isEmpty() ? "" : (" (" + n + ")").toUtf8().constData());
+    }
+    std::printf("\n\n");
+
+    static AudioEngine eng;
+    eng.setChannels(chans);
+
+    int rc = 0;
+    eng.onFailed = [&rc](const QString &why) {
+        std::printf("OPEN FAILED: %s\n", why.toUtf8().constData());
+        rc = 2;
+        QCoreApplication::quit();
+    };
+    eng.onOpened = [&] { std::printf("opened, metering %d s ...\n", seconds); };
+
+    // Meter off the rings exactly the way the STT feeder will, so this proves
+    // the consumer path too, not just that the callback fires.
+    auto *timer = new QTimer(&app);
+    static std::vector<float> scratch;
+    static std::vector<double> peakHold;
+    static int ticks = 0;
+    static bool sawAudio = false;
+    peakHold.assign(chans.size(), -120.0);
+    QObject::connect(timer, &QTimer::timeout, [&] {
+        ++ticks;
+        QString line;
+        for (size_t i = 0; i < eng.ringCount(); ++i) {
+            ChannelRing *r = eng.ring(i);
+            const int avail = r->available();
+            scratch.resize(size_t(std::max(avail, 1)));
+            const int got = r->read(scratch.data(), avail);
+            double sum = 0.0;
+            for (int k = 0; k < got; ++k)
+                sum += double(scratch[size_t(k)]) * double(scratch[size_t(k)]);
+            const double rms = got ? std::sqrt(sum / got) : 0.0;
+            const double db = rms > 1e-9 ? 20.0 * std::log10(rms) : -120.0;
+            if (db > peakHold[i])
+                peakHold[i] = db;
+            if (db > -90.0)
+                sawAudio = true;
+            const int bars = int(std::max(0.0, (db + 60.0) / 60.0 * 20.0));
+            line += QStringLiteral("%1:%2%3 ")
+                        .arg(chans[i] + 1, 2)
+                        .arg(QString(bars, QLatin1Char('#')),
+                             -20, QLatin1Char('.'))
+                        .arg(db > -100 ? QStringLiteral("%1").arg(db, 6, 'f', 1)
+                                       : QStringLiteral("  --  "));
+        }
+        std::printf("%s\n", line.toUtf8().constData());
+
+        if (ticks * 200 >= seconds * 1000) {
+            std::printf("\nframes: %llu over %llu callbacks\n",
+                        (unsigned long long)eng.framesDelivered(),
+                        (unsigned long long)eng.callbackCount());
+            if (eng.callbackCount() == 0)
+                std::printf("DEVICE NEVER CLOCKED — opened but no callbacks\n");
+            else if (!sawAudio)
+                std::printf("OPENED BUT SILENT — device is clocking, every "
+                            "sample is zero. No source is feeding it.\n");
+            else
+                std::printf("peak per channel:\n");
+            if (sawAudio)
+                for (size_t i = 0; i < chans.size(); ++i)
+                    std::printf("  ch %-3d %7.1f dBFS\n", chans[i] + 1,
+                                peakHold[i]);
+            QCoreApplication::quit();
+        }
+    });
+
+    eng.open(*dev, dev->maxInputChannels);
+    timer->start(200);
+    app.exec();
+    eng.close();
+    return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +562,19 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--selftest") == 0)
             return selftest();
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--devices") == 0)
+            return listDevices();
+        if (std::strcmp(argv[i], "--meter") == 0) {
+            // --meter <deviceIndex> [channels] [seconds]
+            const int dev = (i + 1 < argc) ? std::atoi(argv[i + 1]) : -1;
+            const QString chs = (i + 2 < argc) ? QString::fromUtf8(argv[i + 2])
+                                               : QStringLiteral("all");
+            const int secs = (i + 3 < argc) ? std::atoi(argv[i + 3]) : 5;
+            return meterMode(argc, argv, dev, chs, secs);
+        }
+    }
 
     bool headless = false;
     for (int i = 1; i < argc; ++i)
