@@ -26,6 +26,7 @@
 #include "audio.h"
 #include "automix.h"
 #include "channels.h"
+#include "api.h"
 #include "widgets.h"
 
 // A cell that paints a live level bar, so the operator can identify which
@@ -377,4 +378,69 @@ private:
     QComboBox *m_size = nullptr;
     QCheckBox *m_time = nullptr;
     QSpinBox *m_scrollback = nullptr;
+};
+
+// ---------------------------------------------------------------------------
+
+class ApiDialog : public QDialog {
+public:
+    ApiDialog(bool enabled, quint16 port, const QString &bind,
+              const QString &url, QWidget *parent = nullptr)
+        : QDialog(parent) {
+        setWindowTitle(QStringLiteral("API"));
+        auto *lay = new QVBoxLayout(this);
+        auto *form = new QFormLayout;
+
+        m_on = new QCheckBox(QStringLiteral("Serve transcripts on the network"));
+        m_on->setChecked(enabled);
+        form->addRow(QString(), m_on);
+
+        m_port = new QSpinBox;
+        m_port->setRange(1024, 65535);
+        m_port->setValue(port);
+        form->addRow(QStringLiteral("Port"), m_port);
+
+        m_bind = new QComboBox;
+        m_bind->setEditable(true);
+        m_bind->addItem(QStringLiteral("0.0.0.0"));
+        m_bind->addItem(QStringLiteral("127.0.0.1"));
+        for (const QHostAddress &a : QNetworkInterface::allAddresses())
+            if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback())
+                m_bind->addItem(a.toString());
+        m_bind->setCurrentText(bind);
+        form->addRow(QStringLiteral("Listen on"), m_bind);
+
+        lay->addLayout(form);
+
+        auto *addr = new QLabel(url.isEmpty()
+                                    ? QStringLiteral("Not running.")
+                                    : QStringLiteral("Clients connect to:\n%1").arg(url));
+        addr->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        lay->addWidget(addr);
+
+        auto *note = new QLabel(QStringLiteral(
+            "Read-only: clients can subscribe to speakers but cannot change "
+            "anything. No password and no encryption \u2014 keep this on a "
+            "production network, and pin \u201cListen on\u201d to that "
+            "network\u2019s address rather than 0.0.0.0 if the machine is also "
+            "on a public one."));
+        note->setWordWrap(true);
+        note->setStyleSheet(QStringLiteral("color:#8a92a6;"));
+        lay->addWidget(note);
+
+        auto *box = new QDialogButtonBox(QDialogButtonBox::Ok
+                                         | QDialogButtonBox::Cancel);
+        connect(box, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        connect(box, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        lay->addWidget(box);
+    }
+
+    bool enabled() const { return m_on->isChecked(); }
+    quint16 port() const { return quint16(m_port->value()); }
+    QString bind() const { return m_bind->currentText().trimmed(); }
+
+private:
+    QCheckBox *m_on = nullptr;
+    QSpinBox *m_port = nullptr;
+    QComboBox *m_bind = nullptr;
 };

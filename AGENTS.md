@@ -25,7 +25,10 @@ has a reason.
 | `src/stt_null.h` | `NullBackend` — no-op; the selftest fixture |
 | `src/transcript.h` | `TranscriptStore` — per-channel utterances, global `seq`, replay ring |
 | `src/widgets.h` | `TranscriptView`, `ChannelRail`, `namespace theme` |
-| `src/api.h` | `CaptionApi` — QWebSocketServer + small HTTP responder |
+| `src/api.h` | `CaptionApi` — QWebSocketServer + small HTTP responder on one port |
+| `src/dialogs.h` | Settings dialogs (device, channels, transcription, display, API) |
+| `src/mainwindow.h` | `MainWindow` — menus, status bar, the 50 ms tick |
+| `src/pipeline.h` | `CapturePipeline` — rings → resample → gate → backend |
 | `src/main.cpp` | `MainWindow`, dialogs, settings, headless path, `--selftest` |
 | `swift/SpeechShim.swift` | Apple Speech shim, `@_cdecl` C ABI, macOS only |
 | `swift/include/pmcaption_speech.h` | Hand-written C header — the contract of record |
@@ -46,7 +49,11 @@ Never block the audio callback and never allocate on it.
 - **Always run the selftest after touching ring/resample/automix/transcript**:
   `./build/ProdMeshCaption.app/Contents/MacOS/ProdMeshCaption --selftest`
   (must print `PASS`; CI runs it and it gates releases).
-- Headless: `--headless [--api PORT]`. API probe: `tools/wsprobe.py`.
+- Headless: `--headless [--api PORT] [--bind ADDR]`. Provision first with
+  `--configure <deviceIndex> <channels>`; both read the same QSettings the GUI
+  writes. Probe with `tools/wsprobe.py`, protocol in `docs/api.md`.
+- Other CLI modes: `--devices`, `--meter <dev> <chans> [secs]`,
+  `--transcribe <dev> <chans> [secs]`, `--render <png> [preset] [w] [h]`.
 
 ## Measured facts (verified on macOS 26.3 / M3 Max, 2026-08-10)
 

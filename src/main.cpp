@@ -26,6 +26,7 @@
 #include "ring.h"
 #include "stt_apple.h"
 #include "stt_null.h"
+#include "api.h"
 #include "mainwindow.h"
 #include "transcript.h"
 
@@ -388,6 +389,95 @@ static int audioSelftest() {
     return 0;
 }
 
+static int apiSelftest() {
+    std::printf("CaptionApi\n");
+
+    // Delivery rule. These are the cases a caption client actually hits.
+    const std::set<QString> ef{QStringLiteral("final")};
+    const std::set<QString> epf{QStringLiteral("partial"),
+                                QStringLiteral("final")};
+    checkb(CaptionApi::wants(true, {}, ef, QStringLiteral("final"), 3),
+           "all-channels subscriber gets a final");
+    checkb(!CaptionApi::wants(true, {}, ef, QStringLiteral("partial"), 3),
+           "event filter excludes partials");
+    checkb(CaptionApi::wants(false, {3, 7}, epf, QStringLiteral("partial"), 7),
+           "explicit channel subscriber gets its channel");
+    checkb(!CaptionApi::wants(false, {3, 7}, epf, QStringLiteral("final"), 4),
+           "explicit subscriber does not get other channels");
+    // Roster and heartbeat are not channel-specific and must reach everyone,
+    // including a client narrowed to one speaker — otherwise a client that
+    // subscribed to ch3 never learns the device changed.
+    checkb(CaptionApi::wants(false, {3}, {QStringLiteral("state")},
+                             QStringLiteral("state"), -1),
+           "non-channel messages reach narrowed subscribers");
+    checkb(!CaptionApi::wants(true, {}, ef, QStringLiteral("speech"), 1),
+           "speech is opt-in");
+
+    // Message shapes. A client parses these by key, so the keys are contract.
+    ChannelSet cs;
+    cs.resize(4);
+    cs.all()[1].enabled = true;
+    cs.all()[1].name = QStringLiteral("Pastor");
+    cs.all()[1].color = QColor("#e0603a");
+    TranscriptStore ts;
+    ts.setLimits(64, 64);
+    CaptionApi api;
+    api.setSources(&ts, &cs);
+    api.setInfo(QStringLiteral("Dante Virtual Soundcard"),
+                QStringLiteral("apple"), 48000);
+
+    SttSegment seg;
+    seg.channel = 1;
+    seg.utt = 12;
+    seg.rev = 3;
+    seg.text = QStringLiteral("and so we come to the reading");
+    seg.startS = 4.5;
+    seg.endS = 6.25;
+    seg.confidence = 0.87;
+    seg.isFinal = true;
+    const QJsonObject fin = api.segmentJson(ts.add(seg));
+    checkb(fin.value(QStringLiteral("type")).toString() == QLatin1String("final"),
+           "final carries type=final");
+    checkb(fin.value(QStringLiteral("ch")).toInt() == 1, "final carries ch");
+    checkb(quint64(fin.value(QStringLiteral("utt")).toDouble()) == 12,
+           "final carries utt");
+    checkb(fin.contains(QStringLiteral("seq"))
+               && fin.contains(QStringLiteral("wall_ms"))
+               && fin.contains(QStringLiteral("t0")),
+           "final carries seq, wall_ms and t0");
+    checkb(qFuzzyCompare(fin.value(QStringLiteral("conf")).toDouble(), 0.87),
+           "confidence round-trips");
+
+    SttSegment part = seg;
+    part.isFinal = false;
+    part.confidence = -1.0;
+    const QJsonObject par = api.segmentJson(ts.add(part));
+    checkb(par.value(QStringLiteral("type")).toString() == QLatin1String("partial"),
+           "partial carries type=partial");
+    checkb(!par.contains(QStringLiteral("conf")),
+           "unknown confidence is omitted, not sent as -1");
+
+    const QJsonObject ch = api.channelsJson();
+    checkb(ch.value(QStringLiteral("channels")).toArray().size() == 1,
+           "roster contains only enabled channels");
+    const QJsonObject c0 =
+        ch.value(QStringLiteral("channels")).toArray().at(0).toObject();
+    checkb(c0.value(QStringLiteral("id")).toInt() == 1
+               && c0.value(QStringLiteral("name")).toString()
+                      == QLatin1String("Pastor"),
+           "roster entry carries id and name");
+    checkb(c0.value(QStringLiteral("color")).toString() == QLatin1String("#e0603a"),
+           "roster entry carries color");
+
+    const QJsonObject stj = api.statusJson();
+    checkb(stj.value(QStringLiteral("proto")).toInt() == kProtoVersion,
+           "status carries the protocol version");
+    checkb(stj.value(QStringLiteral("device")).toString()
+               == QLatin1String("Dante Virtual Soundcard"),
+           "status carries the device name");
+    return 0;
+}
+
 static int selftest() {
     std::printf("ProdMesh Caption %s selftest\n\n", APP_VERSION);
     ringSelftest();
@@ -396,6 +486,7 @@ static int selftest() {
     transcriptSelftest();
     channelsSelftest();
     audioSelftest();
+    apiSelftest();
     std::printf("\n%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;
 }
@@ -889,6 +980,144 @@ static void applyDarkPalette() {
     QApplication::setPalette(p);
 }
 
+// Runs capture + transcription + API with no window, using the same settings
+// the GUI writes. Provision with --configure first.
+//
+// NOTE this must still be launched from INSIDE the signed .app bundle, or macOS
+// attributes the microphone request to the shell and the app records silence.
+static int headlessMode(int argc, char **argv, int port, const QString &bind) {
+    // QGuiApplication rather than QCoreApplication: the macOS audio stack and
+    // device enumeration still expect a GUI application even with no window.
+    QGuiApplication app(argc, argv);
+    QGuiApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
+    QGuiApplication::setOrganizationName(QStringLiteral("ProdMesh"));
+
+    QSettings st(QStringLiteral("ProdMesh"), QStringLiteral("Caption"));
+    const QString deviceName = st.value(QStringLiteral("device")).toString();
+    if (deviceName.isEmpty()) {
+        std::printf("no device configured — run --configure <deviceIndex> "
+                    "<channels> first\n");
+        return 1;
+    }
+
+    const auto devs = AudioEngine::devices(true);
+    const AudioDeviceInfo *dev = nullptr;
+    for (const auto &d : devs)
+        if (d.name == deviceName)
+            dev = &d;
+    if (!dev) {
+        std::printf("configured device \"%s\" is not present\n",
+                    deviceName.toUtf8().constData());
+        return 1;
+    }
+
+    static ChannelSet channels;
+    channels.load(st, deviceName);
+    if (channels.size() != dev->maxInputChannels)
+        channels.resize(dev->maxInputChannels);
+    if (channels.enabledCount() == 0) {
+        std::printf("no channels enabled for \"%s\"\n",
+                    deviceName.toUtf8().constData());
+        return 1;
+    }
+
+    static TranscriptStore store;
+    static CapturePipeline pipe;
+    static CaptionApi api;
+    const int scrollback =
+        st.value(QStringLiteral("display/scrollback"), 2000).toInt();
+    store.setLimits(scrollback, scrollback);
+    api.setSources(&store, &channels);
+
+#if defined(PMC_HAVE_APPLE_STT)
+    auto backend = std::unique_ptr<SttBackend>(new AppleBackend);
+    const QString backendName = QStringLiteral("apple");
+#else
+    auto backend = std::unique_ptr<SttBackend>(new NullBackend);
+    const QString backendName = QStringLiteral("null");
+#endif
+    pipe.setBackend(std::move(backend));
+    pipe.automix().setEnabled(
+        st.value(QStringLiteral("gate/enabled"), true).toBool());
+    pipe.automix().setThresholdDb(
+        st.value(QStringLiteral("gate/thresholdDb"), 15.0).toDouble());
+    pipe.automix().setHoldMs(
+        st.value(QStringLiteral("gate/holdMs"), 600.0).toDouble());
+    pipe.automix().setFloorDb(
+        st.value(QStringLiteral("gate/floorDb"), -50.0).toDouble());
+
+    pipe.onSegment = [](const SttSegment &s) { api.publishSegment(store.add(s)); };
+    pipe.onState = [](int ch, SttState state, const QString &detail) {
+        api.publishState(ch, state, detail);
+        std::printf("ch %d: %s%s%s\n", ch + 1, sttStateName(state),
+                    detail.isEmpty() ? "" : " — ",
+                    detail.toUtf8().constData());
+    };
+
+    SttOptions opts;
+    opts.locale =
+        st.value(QStringLiteral("locale"), QStringLiteral("en-US")).toString();
+    opts.sampleRate = CapturePipeline::kSttRate;
+    QString err;
+    if (!pipe.start(*dev, channels, opts, &err)) {
+        std::printf("could not start: %s\n", err.toUtf8().constData());
+        return 2;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (int c : pipe.channels())
+        store.setChannelEpoch(c, now);
+
+    api.setInfo(deviceName, backendName, pipe.audio().sampleRate());
+    const QHostAddress addr = bind == QLatin1String("0.0.0.0")
+                                  ? QHostAddress(QHostAddress::Any)
+                                  : QHostAddress(bind);
+    if (!api.start(quint16(port), addr, &err)) {
+        std::printf("could not listen on %s:%d — %s\n",
+                    bind.toUtf8().constData(), port, err.toUtf8().constData());
+        return 3;
+    }
+
+    std::printf("device : %s (%d ch @ %d Hz)\n",
+                deviceName.toUtf8().constData(), dev->maxInputChannels,
+                pipe.audio().sampleRate());
+    std::printf("engine : %s, %s\n", backendName.toUtf8().constData(),
+                opts.locale.toUtf8().constData());
+    std::printf("api    : %s\n", api.url().toUtf8().constData());
+    std::printf("http   : http://%s:%d/api/status\n",
+                bind.toUtf8().constData(), port);
+    for (const auto &c : channels.enabled())
+        std::printf("  ch %-3d %s\n", c.index + 1,
+                    c.displayName().toUtf8().constData());
+    std::printf("\nrunning — Ctrl-C to stop\n");
+
+    auto *tick = new QTimer(&app);
+    QObject::connect(tick, &QTimer::timeout, [] { pipe.tick(); });
+    tick->start(int(CapturePipeline::kTickMs));
+
+    static std::map<int, bool> speaking;
+    auto *beat = new QTimer(&app);
+    QObject::connect(beat, &QTimer::timeout, [] {
+        for (size_t i = 0; i < pipe.channels().size(); ++i) {
+            const int ch = pipe.channels()[i];
+            const bool open = pipe.isOpen(i);
+            if (speaking[ch] != open) {
+                speaking[ch] = open;
+                api.publishSpeech(ch, open);
+            }
+        }
+    });
+    beat->start(100);
+
+    auto *hb = new QTimer(&app);
+    QObject::connect(hb, &QTimer::timeout, [] { api.publishTick(); });
+    hb->start(5000);
+
+    const int rc = app.exec();
+    pipe.stop();
+    api.stop();
+    return rc;
+}
+
 int main(int argc, char **argv) {
     // Before any Q*Application: the selftest must run with no display.
     for (int i = 1; i < argc; ++i)
@@ -935,12 +1164,15 @@ int main(int argc, char **argv) {
             headless = true;
 
     if (headless) {
-        // QGuiApplication, not QCoreApplication: device enumeration and the
-        // audio stack still want a GUI application on macOS even with no window.
-        QGuiApplication app(argc, argv);
-        QGuiApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
-        std::printf("headless mode: capture/API land in M2/M5\n");
-        return 0;
+        int port = kDefaultApiPort;
+        QString bind = QStringLiteral("0.0.0.0");
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--api") == 0 && i + 1 < argc)
+                port = std::atoi(argv[i + 1]);
+            if (std::strcmp(argv[i], "--bind") == 0 && i + 1 < argc)
+                bind = QString::fromUtf8(argv[i + 1]);
+        }
+        return headlessMode(argc, argv, port, bind);
     }
 
     QApplication app(argc, argv);

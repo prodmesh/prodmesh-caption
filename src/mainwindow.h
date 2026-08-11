@@ -17,6 +17,7 @@
 #include <QStatusBar>
 #include <QTimer>
 
+#include "api.h"
 #include "dialogs.h"
 #include "pipeline.h"
 #include "stt_apple.h"
@@ -46,9 +47,13 @@ public:
         statusBar()->addWidget(m_status, 1);
 
         m_view->setSources(&m_store, &m_channels);
-        m_pipe.onSegment = [this](const SttSegment &s) { m_store.add(s); };
+        m_api.setSources(&m_store, &m_channels);
+        m_pipe.onSegment = [this](const SttSegment &s) {
+            m_api.publishSegment(m_store.add(s));
+        };
         m_pipe.onState = [this](int ch, SttState st, const QString &detail) {
             m_state[ch] = st;
+            m_api.publishState(ch, st, detail);
             if (st == SttState::Failed && !detail.isEmpty())
                 statusBar()->showMessage(
                     QStringLiteral("Channel %1: %2").arg(ch + 1).arg(detail),
@@ -94,6 +99,7 @@ private:
                        &MainWindow::editTranscription);
         set->addAction(QStringLiteral("Display…"), this,
                        &MainWindow::editDisplay);
+        set->addAction(QStringLiteral("API…"), this, &MainWindow::editApi);
 
         auto *view = menuBar()->addMenu(QStringLiteral("&View"));
         view->addAction(QStringLiteral("Jump to Live"), this,
@@ -216,6 +222,38 @@ private:
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         for (int c : m_pipe.channels())
             m_store.setChannelEpoch(c, now);
+
+        m_api.setInfo(d->name, backendName(), m_pipe.audio().sampleRate());
+        startApi();
+    }
+
+    void startApi() {
+        m_api.stop();
+        if (!m_apiEnabled)
+            return;
+        QString err;
+        const QHostAddress bind = m_apiBind == QLatin1String("0.0.0.0")
+                                      ? QHostAddress(QHostAddress::Any)
+                                      : QHostAddress(m_apiBind);
+        if (!m_api.start(m_apiPort, bind, &err))
+            QMessageBox::warning(
+                this, QStringLiteral("API"),
+                QStringLiteral("Could not listen on %1:%2 — %3")
+                    .arg(m_apiBind).arg(m_apiPort).arg(err));
+        else
+            m_api.publishChannels();
+    }
+
+    void editApi() {
+        ApiDialog dlg(m_apiEnabled, m_apiPort, m_apiBind,
+                      m_api.running() ? m_api.url() : QString(), this);
+        if (dlg.exec() != QDialog::Accepted)
+            return;
+        m_apiEnabled = dlg.enabled();
+        m_apiPort = dlg.port();
+        m_apiBind = dlg.bind();
+        saveSettings();
+        startApi();
     }
 
     void onTick() {
@@ -238,9 +276,23 @@ private:
         }
         m_rail->setEntries(std::move(entries));
 
+        // Speech edges are published as they happen, not polled by clients.
+        for (size_t i = 0; i < m_pipe.channels().size(); ++i) {
+            const int ch = m_pipe.channels()[i];
+            const bool open = m_pipe.isOpen(i);
+            if (m_speaking[ch] != open) {
+                m_speaking[ch] = open;
+                m_api.publishSpeech(ch, open);
+            }
+        }
+
         if (++m_statusTicks >= 10) {  // 2 Hz is plenty for the status bar
             m_statusTicks = 0;
             updateStatus();
+        }
+        if (++m_apiTicks >= 100) {  // 5 s heartbeat
+            m_apiTicks = 0;
+            m_api.publishTick();
         }
     }
 
@@ -280,7 +332,12 @@ private:
                       .arg(m_gateEnabled
                                ? QStringLiteral("gate %1 dB").arg(m_gateThresholdDb, 0, 'f', 0)
                                : QStringLiteral("gate off"))
-                      .arg(extra));
+                      .arg(extra)
+                  + (m_api.running()
+                         ? QStringLiteral("   ·   %1   ·   %2 client(s)")
+                               .arg(m_api.url())
+                               .arg(m_api.clientCount())
+                         : QStringLiteral("   ·   API off")));
     }
 
     void setStatus(const QString &s) { m_status->setText(QStringLiteral("  ") + s); }
@@ -300,6 +357,8 @@ private:
         startCapture();
     }
 
+    void republishChannels() { m_api.publishChannels(); }
+
     void editChannels() {
         const AudioDeviceInfo *d = currentDevice();
         if (!d)
@@ -318,6 +377,7 @@ private:
         assignMissingColors();
         saveSettings();
         startCapture();
+        republishChannels();
     }
 
     void editTranscription() {
@@ -379,6 +439,11 @@ private:
             st.value(QStringLiteral("gate/thresholdDb"), 15.0).toDouble();
         m_gateHoldMs = st.value(QStringLiteral("gate/holdMs"), 600.0).toDouble();
         m_gateFloorDb = st.value(QStringLiteral("gate/floorDb"), -50.0).toDouble();
+        m_apiEnabled = st.value(QStringLiteral("api/enabled"), true).toBool();
+        m_apiPort = quint16(st.value(QStringLiteral("api/port"),
+                                     kDefaultApiPort).toUInt());
+        m_apiBind = st.value(QStringLiteral("api/bind"),
+                             QStringLiteral("0.0.0.0")).toString();
         m_scrollback = st.value(QStringLiteral("display/scrollback"), 2000).toInt();
         m_store.setLimits(m_scrollback, m_scrollback);
         m_view->setFontPreset(FontPreset(
@@ -399,6 +464,9 @@ private:
         st.setValue(QStringLiteral("gate/thresholdDb"), m_gateThresholdDb);
         st.setValue(QStringLiteral("gate/holdMs"), m_gateHoldMs);
         st.setValue(QStringLiteral("gate/floorDb"), m_gateFloorDb);
+        st.setValue(QStringLiteral("api/enabled"), m_apiEnabled);
+        st.setValue(QStringLiteral("api/port"), m_apiPort);
+        st.setValue(QStringLiteral("api/bind"), m_apiBind);
         st.setValue(QStringLiteral("display/scrollback"), m_scrollback);
         st.setValue(QStringLiteral("display/fontPreset"),
                     int(m_view->fontPreset()));
@@ -429,5 +497,11 @@ private:
     double m_gateFloorDb = -50.0;
     int m_scrollback = 2000;
     int m_statusTicks = 0;
+    int m_apiTicks = 0;
     qint64 m_openedAtMs = 0;
+    CaptionApi m_api;
+    bool m_apiEnabled = true;
+    quint16 m_apiPort = kDefaultApiPort;
+    QString m_apiBind = QStringLiteral("0.0.0.0");
+    std::map<int, bool> m_speaking;
 };
