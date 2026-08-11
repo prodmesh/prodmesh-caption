@@ -19,6 +19,7 @@
 #include <QString>
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -28,7 +29,15 @@
 
 class AppleBackend : public SttBackend {
 public:
-    ~AppleBackend() override { stop(); }
+    AppleBackend() : m_alive(std::make_shared<bool>(true)) {}
+    ~AppleBackend() override {
+        // A result callback already queued to the main thread still holds a
+        // raw pointer to this backend. Clearing the flag turns those queued
+        // lambdas into no-ops; without it, changing device or channels while a
+        // channel is mid-utterance is a use-after-free.
+        *m_alive = false;
+        stop();
+    }
 
     QString id() const override { return QStringLiteral("apple"); }
     QString displayName() const override {
@@ -181,6 +190,7 @@ private:
             return;
         const pmc_handle handle = ev->session;
         const uint32_t kind = ev->kind;
+        auto alive = self->m_alive;
         SttSegment seg;
         seg.utt = ev->utt;
         seg.rev = ev->rev;
@@ -194,7 +204,9 @@ private:
 
         QMetaObject::invokeMethod(
             qApp,
-            [self, handle, kind, seg = std::move(seg)]() mutable {
+            [self, alive, handle, kind, seg = std::move(seg)]() mutable {
+                if (!*alive)
+                    return;  // backend destroyed while this was in flight
                 self->deliver(handle, kind, std::move(seg));
             },
             Qt::QueuedConnection);
@@ -242,6 +254,7 @@ private:
     std::map<int, SttHealth> m_health;       // main thread only
     std::map<pmc_handle, int> m_byHandle;    // shared with the callback thread
     mutable std::mutex m_mutex;
+    std::shared_ptr<bool> m_alive;
 };
 
 #endif  // PMC_HAVE_APPLE_STT

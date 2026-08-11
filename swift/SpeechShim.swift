@@ -30,7 +30,8 @@ private final class Session: @unchecked Sendable {
     let converter: AVAudioConverter
 
     let lock = NSLock()
-    var framesPushed: Int64 = 0
+    var framesPushed: Int64 = 0     // input frames, for flush() boundaries
+    var outputFrames: Int64 = 0     // output frames, the analyzer's timeline
     var seq: UInt64 = 0
     var utt: UInt64 = 0
     var rev: UInt64 = 0
@@ -76,6 +77,17 @@ private final class Session: @unchecked Sendable {
         }
         if isFinal { sawFinal = true }
         return (utt, rev)
+    }
+
+    // Reserves `n` frames of the output timeline and returns where they start.
+    // The analyzer requires strictly increasing, non-overlapping input times,
+    // and the output timeline is the only one guaranteed contiguous.
+    func takeOutputFrames(_ n: AVAudioFrameCount) -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let start = outputFrames
+        outputFrames += Int64(n)
+        return start
     }
 
     func markDead() {
@@ -446,38 +458,65 @@ public func shim_pmc_push(_ h: UInt64, _ frames: UnsafePointer<Float>?,
     inBuf.frameLength = AVAudioFrameCount(n)
     memcpy(dst[0], frames, Int(n) * MemoryLayout<Float>.size)
 
-    let ratio = s.outFormat.sampleRate / s.inFormat.sampleRate
-    let outCap = AVAudioFrameCount(Double(n) * ratio) + 64
-    guard let outBuf = AVAudioPCMBuffer(pcmFormat: s.outFormat,
-                                        frameCapacity: outCap) else { return -1 }
-    var supplied = false
-    var err: NSError?
-    s.converter.convert(to: outBuf, error: &err) { _, status in
-        if supplied {
-            status.pointee = .noDataNow
-            return nil
+    // AVAudioConverter BUFFERS INTERNALLY and caps a single conversion at about
+    // 4096 frames — feeding it 4800 returns 4096 and carries the rest into the
+    // next call. So the number of output frames does not match the number of
+    // input frames handed in, and timestamping from an input-frame counter
+    // labels the next buffer with a time it has already covered. The analyzer
+    // rejects that with "Audio input timestamp overlaps or precedes prior audio
+    // input" and kills the channel.
+    //
+    // Two consequences, both load-bearing:
+    //   * drain the converter in a loop until it runs dry, or audio is silently
+    //     left inside it;
+    //   * timestamp from an OUTPUT-frame counter in the OUTPUT timeline, which
+    //     is contiguous by construction.
+    var accepted = false
+    var produced: AVAudioFrameCount = 0
+    var dropped = false
+    while true {
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: s.outFormat,
+                                            frameCapacity: 4096) else { break }
+        var err: NSError?
+        let status = s.converter.convert(to: outBuf, error: &err) { _, st in
+            if accepted {
+                st.pointee = .noDataNow
+                return nil
+            }
+            accepted = true
+            st.pointee = .haveData
+            return inBuf
         }
-        supplied = true
-        status.pointee = .haveData
-        return inBuf
-    }
-    if err != nil || outBuf.frameLength == 0 { return 0 }
+        if err != nil { break }
+        if outBuf.frameLength == 0 {
+            if status == .haveData { continue }
+            break
+        }
 
-    // bufferStartTime is in the PUSH timeline, so transcript timestamps line up
-    // with the audio the caller sent regardless of the analyzer's rate.
-    let ts = CMTime(value: startFrame, timescale: CMTimeScale(s.inFormat.sampleRate))
-    let result = s.cont.yield(AnalyzerInput(buffer: outBuf, bufferStartTime: ts))
-    switch result {
-    case .enqueued:
-        return n
-    case .dropped, .terminated:
+        let startOut = s.takeOutputFrames(outBuf.frameLength)
+        let ts = CMTime(value: startOut,
+                        timescale: CMTimeScale(s.outFormat.sampleRate))
+        if ProcessInfo.processInfo.environment["PMC_DEBUG"] != nil {
+            FileHandle.standardError.write(
+                "push h=\(h) in=\(n) out=\(outBuf.frameLength) tsFrame=\(startOut)\n"
+                    .data(using: .utf8)!)
+        }
+        let result = s.cont.yield(AnalyzerInput(buffer: outBuf, bufferStartTime: ts))
+        if case .enqueued = result {
+            produced += outBuf.frameLength
+        } else {
+            dropped = true
+        }
+        if status != .haveData { break }
+    }
+
+    if dropped {
         s.lock.lock()
         s.dropped += UInt64(n)
         s.lock.unlock()
         return 0
-    @unknown default:
-        return 0
     }
+    return produced > 0 ? n : 0
 }
 
 @available(macOS 26.0, *)
@@ -485,8 +524,10 @@ public func shim_pmc_push(_ h: UInt64, _ frames: UnsafePointer<Float>?,
 public func shim_pmc_flush(_ h: UInt64) -> Int32 {
     guard let s = Registry.shared.get(h) else { return -1 }
     let analyzer = s.analyzer
-    let t = CMTime(value: s.framesPushed,
-                   timescale: CMTimeScale(s.inFormat.sampleRate))
+    s.lock.lock()
+    let outNow = s.outputFrames
+    s.lock.unlock()
+    let t = CMTime(value: outNow, timescale: CMTimeScale(s.outFormat.sampleRate))
     Task.detached { try? await analyzer.finalize(through: t) }
     return 0
 }

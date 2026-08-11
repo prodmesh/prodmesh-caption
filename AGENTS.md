@@ -67,6 +67,16 @@ much of which is wrong on these points.
   8 realtime channels cost ~⅓ of one core, and that cost lands in
   `Speech.framework/XPCServices/localspeechrecognition.xpc`, not in our process
   (we stay ~20 MB RSS). No model ships with the app on macOS.
+- **AVAudioConverter buffers internally and caps a conversion at ~4096 frames.**
+  Feeding it 4800 returns 4096 and carries the rest into the next call, so the
+  output frame count does NOT match the input frame count you handed in.
+  Timestamping `AnalyzerInput` from an input-frame counter therefore labels a
+  buffer with a time already covered, and the analyzer kills the channel with
+  "Audio input timestamp overlaps or precedes prior audio input". Drain the
+  converter in a loop, and timestamp from an OUTPUT-frame counter in the output
+  timeline — that one is contiguous by construction. This only shows up when a
+  push exceeds 4096 frames, i.e. when the 300 ms pre-roll fires, which is why it
+  reproduces with a quiet mic (gate starts closed) and not with a hot channel.
 - **The analyzer's input format is Int16 @ 16 kHz mono**, not float32.
   `AVAudioPCMBuffer.floatChannelData` is nil on those buffers — convert with
   `AVAudioConverter` in the Swift shim. Getting this wrong is a force-unwrap
@@ -125,6 +135,13 @@ much of which is wrong on these points.
 - **Taking an NSLock directly inside an `async` function is an error in the
   Swift 6 language mode.** Put the locking in a synchronous method and call
   that from the async context (see `Session.beginResult`).
+- **A queued result callback outlives the backend.** `AppleBackend::trampoline`
+  hops to the main thread with a raw `this`; changing device or channels while a
+  channel is mid-utterance destroys the backend before that lambda runs. Guarded
+  with a `shared_ptr<bool>` alive flag — same pattern as `AudioEngine`.
+- `PMC_DEBUG=1` logs every push (input frames, output frames, timestamp frame)
+  to stderr. That is how the timestamp bug above was found; reach for it first
+  when a channel dies for no visible reason.
 
 ## Conventions
 

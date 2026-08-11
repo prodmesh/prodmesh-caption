@@ -7,6 +7,8 @@
 #pragma once
 
 #include <QAction>
+
+#include <cstdio>
 #include <QApplication>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -54,6 +56,11 @@ public:
         m_pipe.onState = [this](int ch, SttState st, const QString &detail) {
             m_state[ch] = st;
             m_api.publishState(ch, st, detail);
+            // Also to stderr: when a channel dies mid-service the status bar
+            // message is gone in eight seconds, and this is the only record.
+            if (st == SttState::Degraded || st == SttState::Failed)
+                std::fprintf(stderr, "[caption] ch %d %s: %s\n", ch + 1,
+                             sttStateName(st), detail.toUtf8().constData());
             if (st == SttState::Failed && !detail.isEmpty())
                 statusBar()->showMessage(
                     QStringLiteral("Channel %1: %2").arg(ch + 1).arg(detail),
