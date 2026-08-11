@@ -70,6 +70,13 @@ public:
 
         if (s.isFinal) {
             m_inflight.erase(s.channel);
+            // A final with no words retires the partial but is not a line.
+            bool words = false;
+            for (const QChar &c : u.text)
+                if (c.isLetterOrNumber())
+                    words = true;
+            if (!words)
+                return u;
             m_lines.push_back(u);
         } else {
             // Out-of-order or coalesced partials: never let an older rev

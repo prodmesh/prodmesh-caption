@@ -93,6 +93,18 @@ much of which is wrong on these points.
   and zero finals in 22 s while its neighbours finalised normally. The pipeline
   force-commits after `CapturePipeline::kMaxUtteranceMs`. Without that, the most
   talkative speaker in the room is the one whose captions never appear.
+- **Flushing on the gate's closing EDGE chops every sentence.** A speaker dips
+  below the threshold between words, so an edge-triggered flush finalises a
+  fragment several times per sentence — producing one- and two-word lines and
+  finals containing only punctuation. The closure has to persist
+  (`kFlushAfterClosedMs`) before it counts as end-of-turn.
+- **With one enabled channel the cross-channel gate is meaningless** — that
+  channel is always the loudest, so it collapses into a bare noise gate at the
+  floor and chatters. It stays open below two channels and lets the engine's own
+  endpointing do the work.
+- **Confidence must be the minimum over runs that contain WORDS.** A run holding
+  just a comma carries confidence 0 and drags a whole correct sentence to 0.00,
+  which then renders as a warning.
 - **The cross-channel gate threshold must sit inside the bleed gap.** 9 dB gated
   out legitimate quieter speakers (one channel's mean confidence fell from 0.61
   to 0.21); real bleed sits 15-25 dB down, so the default is now 15 dB. NOTE

@@ -50,6 +50,19 @@ public:
         if (m_n == 0)
             return;
 
+        // With one channel there is nothing to compare against — that channel
+        // is always the loudest — so the cross-channel gate collapses into a
+        // bare noise gate at the floor, which chatters around the threshold on
+        // an ordinary microphone and chops every sentence into fragments. A
+        // gate whose whole purpose is suppressing bleed between mics has no job
+        // when there is only one mic, so it stays open and lets the engine's
+        // own endpointing do the work.
+        if (m_n < 2) {
+            m_open[0] = 1;
+            m_env[0] = rms[0] > 1e-9 ? 20.0 * std::log10(double(rms[0])) : -300.0;
+            return;
+        }
+
         // Envelope: fast attack so a word onset qualifies immediately, slower
         // release so the tail of a word does not drop us under the threshold.
         const double aAtk = std::exp(-m_blockMs / 8.0);

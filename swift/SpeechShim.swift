@@ -400,11 +400,20 @@ public func shim_pmc_open(_ bcp47: UnsafePointer<CChar>?, _ pushRate: Double,
                     // Confidence arrives as per-run attributes rather than one
                     // scalar; report the minimum, which is the honest summary
                     // for a caption operator deciding whether to trust a line.
+                    // Minimum across runs, so the number means "the weakest
+                    // word in this line" — but only over runs that contain
+                    // actual words. A run holding just a comma carries
+                    // confidence 0 and would otherwise drag an entire correct
+                    // sentence down to 0.00, which then renders as a warning.
                     var conf = -1.0
                     if !attrs.isEmpty {
                         var lo = Double.greatestFiniteMagnitude
                         for run in r.text.runs {
-                            if let c = run.transcriptionConfidence {
+                            guard let c = run.transcriptionConfidence else { continue }
+                            let slice = r.text[run.range]
+                            if String(slice.characters).contains(where: {
+                                $0.isLetter || $0.isNumber
+                            }) {
                                 lo = min(lo, c)
                             }
                         }

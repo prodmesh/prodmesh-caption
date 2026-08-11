@@ -36,6 +36,15 @@ public:
     // utterance is force-committed after this long regardless of silence.
     static constexpr double kMaxUtteranceMs = 7000.0;
 
+    // How long the gate must stay shut before we force an utterance boundary.
+    // Flushing on the closing EDGE looks right and is wrong: an ordinary
+    // speaker dips below the threshold between words, so an edge-triggered
+    // flush finalises a fragment several times per sentence — which is what
+    // produces a transcript of one- and two-word lines, and finals containing
+    // nothing but punctuation. A real end-of-turn pause is much longer than an
+    // inter-word dip, so require the closure to persist.
+    static constexpr double kFlushAfterClosedMs = 700.0;
+
     void setBackend(SttBackendPtr b) {
         m_backend = std::move(b);
         if (!m_backend)
@@ -43,13 +52,23 @@ public:
         // The pipeline intercepts results so it can track per-channel
         // finalisation timing, then forwards them on unchanged.
         m_backend->onSegment = [this](const SttSegment &s) {
+            // A forced boundary with almost no audio behind it yields a result
+            // that is punctuation only ("." or ","). It is not a caption, and a
+            // column of them is actively misleading about what was said.
+            // Partials like that are dropped outright; an empty FINAL is still
+            // forwarded, because downstream needs it to retire the in-flight
+            // partial for that channel.
+            if (!hasSpeech(s.text) && !s.isFinal)
+                return;
+            SttSegment seg = s;
+            seg.text = tidy(seg.text);
             if (s.isFinal) {
                 const int i = indexOf(s.channel);
                 if (i >= 0)
                     m_sinceFinalMs[size_t(i)] = 0.0;
             }
             if (onSegment)
-                onSegment(s);
+                onSegment(seg);
         };
         m_backend->onState = [this](int ch, SttState st, const QString &d) {
             if (onState)
@@ -88,6 +107,8 @@ public:
         m_wasOpen.assign(m_channels.size(), 0);
         m_levelDb.assign(m_channels.size(), -120.0);
         m_sinceFinalMs.assign(m_channels.size(), 0.0);
+        m_closedMs.assign(m_channels.size(), 0.0);
+        m_flushedWhileShut.assign(m_channels.size(), 0);
         m_automix.configure(int(m_channels.size()), kTickMs);
 
         if (m_backend && !m_backend->start(m_channels, opts, error))
@@ -147,15 +168,19 @@ public:
             if (!open) {
                 // Keep the tail as pre-roll rather than discarding it.
                 appendPreroll(i, m_blocks[i]);
-                if (m_wasOpen[i]) {
-                    // Closing edge: tell the engine the utterance ended now,
-                    // instead of letting it wait out its own silence timeout.
+                m_closedMs[i] += kTickMs;
+                if (m_wasOpen[i])
+                    m_wasOpen[i] = 0;
+                // Only a sustained closure ends the utterance, and only once.
+                if (m_closedMs[i] >= kFlushAfterClosedMs && !m_flushedWhileShut[i]) {
                     if (m_backend)
                         m_backend->flush(ch);
-                    m_wasOpen[i] = 0;
+                    m_flushedWhileShut[i] = 1;
                 }
                 continue;
             }
+            m_closedMs[i] = 0.0;
+            m_flushedWhileShut[i] = 0;
 
             if (!m_wasOpen[i]) {
                 // Opening edge: replay the pre-roll so the first word survives.
@@ -188,6 +213,29 @@ public:
     }
     bool isOpen(size_t i) const { return m_automix.isOpen(int(i)); }
 
+public:
+    // Strips the leading punctuation an engine emits when an utterance boundary
+    // lands mid-phrase — lines that start ", .." rather than with a word. The
+    // caption is what a person reads; leftover boundary punctuation is noise.
+    static QString tidy(QString t) {
+        int i = 0;
+        while (i < t.size()
+               && (t[i].isSpace() || t[i] == QLatin1Char(',')
+                   || t[i] == QLatin1Char('.') || t[i] == QLatin1Char('-')
+                   || t[i] == QChar(0x2026)))
+            ++i;
+        t.remove(0, i);
+        return t.trimmed();
+    }
+
+    // True if there is anything a human would read as words.
+    static bool hasSpeech(const QString &t) {
+        for (const QChar &c : t)
+            if (c.isLetterOrNumber())
+                return true;
+        return false;
+    }
+
 private:
     int indexOf(int channel) const {
         for (size_t i = 0; i < m_channels.size(); ++i)
@@ -214,6 +262,8 @@ private:
     std::vector<char> m_wasOpen;
     std::vector<double> m_levelDb;
     std::vector<double> m_sinceFinalMs;
+    std::vector<double> m_closedMs;
+    std::vector<char> m_flushedWhileShut;
     std::vector<float> m_rms;
     std::vector<std::vector<float>> m_blocks;
     std::vector<float> m_scratch;

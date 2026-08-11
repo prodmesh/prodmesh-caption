@@ -291,6 +291,38 @@ static int transcriptSelftest() {
     checkb(ts.inflight().at(3).text == QStringLiteral("fresh"),
            "late older rev does not overwrite newer partial");
 
+    // A forced utterance boundary with almost no audio behind it produces a
+    // punctuation-only result. It must retire the in-flight partial without
+    // becoming a transcript line, or the log fills with rows reading ".".
+    TranscriptStore pt;
+    pt.setLimits(64, 64);
+    SttSegment p1;
+    p1.channel = 9;
+    p1.utt = 1;
+    p1.text = QStringLiteral("hello the");
+    pt.add(p1);
+    checkb(pt.inflight().count(9) == 1, "partial in flight before the boundary");
+    SttSegment pf = p1;
+    pf.isFinal = true;
+    pf.text = QStringLiteral(" . ");
+    pt.add(pf);
+    checkb(pt.lines().empty(), "punctuation-only final is not a line");
+    checkb(pt.inflight().count(9) == 0,
+           "punctuation-only final still retires the partial");
+
+    checkb(CapturePipeline::tidy(QStringLiteral(",.. and we know that"))
+               == QStringLiteral("and we know that"),
+           "leading boundary punctuation is stripped");
+    checkb(CapturePipeline::tidy(QStringLiteral("Good morning."))
+               == QStringLiteral("Good morning."),
+           "ordinary text is left alone");
+    checkb(CapturePipeline::tidy(QStringLiteral("  . ")).isEmpty(),
+           "all-punctuation tidies to empty");
+    checkb(!CapturePipeline::hasSpeech(QStringLiteral(" ,. ")),
+           "punctuation is not speech");
+    checkb(CapturePipeline::hasSpeech(QStringLiteral("chapter 8")),
+           "digits count as speech");
+
     // Replay.
     const quint64 mark = ts.seq();
     nb.emitSegment(4, "hello", true);
