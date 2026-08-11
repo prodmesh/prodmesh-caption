@@ -21,7 +21,8 @@ endif()
 qt_add_executable(caption
     src/main.cpp
     src/ring.h src/resample.h src/automix.h src/channels.h src/audio.h
-    src/stt.h src/stt_null.h src/stt_apple.h src/pipeline.h src/transcript.h)
+    src/stt.h src/stt_null.h src/stt_apple.h src/pipeline.h src/transcript.h
+    src/widgets.h src/dialogs.h src/mainwindow.h)
 
 target_include_directories(caption PRIVATE ${PORTAUDIO_INCLUDE_DIR})
 target_link_libraries(caption PRIVATE

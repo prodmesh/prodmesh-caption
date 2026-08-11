@@ -26,6 +26,7 @@
 #include "ring.h"
 #include "stt_apple.h"
 #include "stt_null.h"
+#include "mainwindow.h"
 #include "transcript.h"
 
 // ---------------------------------------------------------------------------
@@ -678,24 +679,215 @@ static int transcribeMode(int argc, char **argv, int devIndex,
     return 0;
 }
 
+// Writes the device and channel assignment into settings and exits, so a rack
+// machine can be provisioned without a display, and so a known configuration
+// can be set up before launching the window.
+static int configureMode(int argc, char **argv, int devIndex,
+                         const QString &chSpec) {
+    QGuiApplication app(argc, argv);
+    QGuiApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
+    QGuiApplication::setOrganizationName(QStringLiteral("ProdMesh"));
+
+    const auto devs = AudioEngine::devices(true);
+    const AudioDeviceInfo *dev = nullptr;
+    for (const auto &d : devs)
+        if (d.index == devIndex)
+            dev = &d;
+    if (!dev) {
+        std::printf("no input device with index %d (try --devices)\n", devIndex);
+        return 1;
+    }
+
+    QSettings st(QStringLiteral("ProdMesh"), QStringLiteral("Caption"));
+    ChannelSet set;
+    set.load(st, dev->name);
+    if (set.size() != dev->maxInputChannels)
+        set.resize(dev->maxInputChannels);
+
+    const QStringList names =
+        AudioEngine::channelNames(dev->name, dev->maxInputChannels);
+    for (auto &c : set.all())
+        c.enabled = false;
+    for (int ch : parseChannels(chSpec, dev->maxInputChannels)) {
+        if (ch < 0 || ch >= set.size())
+            continue;
+        ChannelConfig &c = set.all()[size_t(ch)];
+        c.enabled = true;
+        if (c.name.isEmpty())
+            c.name = ch < names.size() && !names[ch].isEmpty()
+                         ? names[ch]
+                         : QStringLiteral("Ch %1").arg(ch + 1);
+        if (!c.color.isValid())
+            c.color = set.nextColor();
+        if (ch < names.size())
+            c.deviceChannel = names[ch];
+    }
+    set.save(st, dev->name);
+    st.setValue(QStringLiteral("device"), dev->name);
+    st.sync();
+
+    std::printf("configured %s:\n", dev->name.toUtf8().constData());
+    for (const auto &c : set.enabled())
+        std::printf("  ch %-3d  %-20s  %s\n", c.index + 1,
+                    c.displayName().toUtf8().constData(),
+                    c.color.name().toUtf8().constData());
+    return 0;
+}
+
+static void applyDarkPalette();
+
+// Renders the transcript view offscreen with representative content and writes
+// a PNG. This is how the layout gets reviewed without a display or a screen
+// recording permission, and it makes font-preset changes reviewable in a diff.
+static int renderMode(int argc, char **argv, const QString &path, int presetIdx,
+                      int w, int h) {
+    // The offscreen platform plugin is not bundled by macdeployqt (only cocoa
+    // is), so use a real window parked off the visible desktop instead.
+    QApplication app(argc, argv);
+    QApplication::setStyle(QStringLiteral("Fusion"));
+    applyDarkPalette();
+
+    struct Sample {
+        const char *name;
+        const char *color;
+        const char *text;
+        double conf;
+    };
+    static const Sample kFinals[] = {
+        {"Pastor", "#e0603a",
+         "Good morning everyone, and welcome to the second service. Today we "
+         "come to the letter to the Romans, chapter eight.", 0.94},
+        {"Lectern", "#3ab0e0",
+         "A reading from the letter of Paul to the church in Rome.", 0.88},
+        {"Worship", "#57c26b",
+         "Please stand as we sing together. The next song is Great Is Thy "
+         "Faithfulness, in the key of G.", 0.77},
+        {"Tech", "#4ec9c0",
+         "Comms check, comms check. Camera two, can you give me a wider shot "
+         "on the stage left riser please.", 0.21},
+        {"Pastor", "#e0603a",
+         "And we know that in all things God works for the good of those who "
+         "love him, who have been called according to his purpose.", 0.91},
+        {"Kids", "#e07aa8",
+         "The children are dismissed to their classes now.", 0.86},
+        {"Announce", "#e09040",
+         "Coffee and tea are served in the courtyard immediately following "
+         "the service. Everyone is welcome.", 0.97},
+    };
+
+    ChannelSet set;
+    set.resize(8);
+    const char *names[] = {"Pastor", "Lectern", "Worship", "Host",
+                           "Guest",  "Kids",    "Tech",    "Announce"};
+    const char *colors[] = {"#e0603a", "#3ab0e0", "#57c26b", "#e0c05c",
+                            "#b070e0", "#e07aa8", "#4ec9c0", "#e09040"};
+    for (int i = 0; i < 8; ++i) {
+        set.all()[size_t(i)].enabled = true;
+        set.all()[size_t(i)].name = QString::fromUtf8(names[i]);
+        set.all()[size_t(i)].color = QColor(colors[i]);
+    }
+
+    TranscriptStore store;
+    store.setLimits(200, 200);
+    qint64 t = QDateTime::currentMSecsSinceEpoch() - 60000;
+    int utt = 1;
+    for (const Sample &s : kFinals) {
+        int ch = 0;
+        for (int i = 0; i < 8; ++i)
+            if (set.all()[size_t(i)].name == QString::fromUtf8(s.name))
+                ch = i;
+        store.setChannelEpoch(ch, t);
+        SttSegment seg;
+        seg.channel = ch;
+        seg.utt = quint64(utt++);
+        seg.text = QString::fromUtf8(s.text);
+        seg.confidence = s.conf;
+        seg.isFinal = true;
+        store.add(seg);
+        t += 7000;
+    }
+    // Two channels mid-utterance, which is what the pinned band exists for.
+    for (auto pair : {std::make_pair(0, "so as we look at this passage together"),
+                      std::make_pair(4, "and I just want to say thank")}) {
+        SttSegment seg;
+        seg.channel = pair.first;
+        seg.utt = quint64(utt++);
+        seg.text = QString::fromUtf8(pair.second);
+        seg.isFinal = false;
+        store.add(seg);
+    }
+
+    auto *win = new QWidget;
+    win->resize(w, h);
+    auto *lay = new QHBoxLayout(win);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(0);
+    auto *view = new TranscriptView;
+    auto *rail = new ChannelRail;
+    lay->addWidget(view, 1);
+    lay->addWidget(rail, 0);
+    view->setSources(&store, &set);
+    view->setFontPreset(FontPreset(std::clamp(presetIdx, 0, 2)));
+
+    std::vector<ChannelRail::Entry> entries;
+    const double levels[] = {-14, -38, -21, -120, -46, -19, -27, -16};
+    const bool open[] = {true, false, true, false, false, true, true, true};
+    const SttState states[] = {SttState::Running,  SttState::Running,
+                               SttState::Running,  SttState::Idle,
+                               SttState::Running,  SttState::Running,
+                               SttState::Degraded, SttState::Running};
+    for (int i = 0; i < 8; ++i) {
+        ChannelRail::Entry e;
+        e.channel = i;
+        e.name = QString::fromUtf8(names[i]);
+        e.color = QColor(colors[i]);
+        e.levelDb = levels[i];
+        e.open = open[i];
+        e.state = states[i];
+        entries.push_back(e);
+    }
+    rail->setEntries(std::move(entries));
+
+    win->move(-6000, -6000);
+    win->show();
+    QApplication::processEvents();
+    view->scrollToBottom();
+    view->refresh();
+    QApplication::processEvents();
+
+    const QPixmap pm = win->grab();
+    if (!pm.save(path)) {
+        std::printf("could not write %s\n", path.toUtf8().constData());
+        return 1;
+    }
+    std::printf("wrote %s (%dx%d, preset %d)\n", path.toUtf8().constData(), w, h,
+                presetIdx);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 
-class MainWindow : public QMainWindow {
-public:
-    MainWindow() {
-        setWindowTitle(QStringLiteral("ProdMesh Caption %1").arg(APP_VERSION));
-        resize(1100, 700);
-        auto *central = new QWidget;
-        auto *lay = new QVBoxLayout(central);
-        auto *lbl = new QLabel(
-            QStringLiteral("Capture, transcription and the transcript view "
-                           "land in M2-M4.\nRun --selftest to exercise the "
-                           "core."));
-        lbl->setAlignment(Qt::AlignCenter);
-        lay->addWidget(lbl);
-        setCentralWidget(central);
-    }
-};
+// Fusion plus an explicit dark palette, rather than a stylesheet. Qt's Fusion
+// style draws its own combo/spin arrows, and any QSS box rule on those controls
+// suppresses the glyphs — so the theme is a palette, not a sheet.
+static void applyDarkPalette() {
+    QPalette p;
+    p.setColor(QPalette::Window, theme::bg);
+    p.setColor(QPalette::WindowText, theme::text);
+    p.setColor(QPalette::Base, theme::panel);
+    p.setColor(QPalette::AlternateBase, theme::bg);
+    p.setColor(QPalette::Text, theme::text);
+    p.setColor(QPalette::Button, theme::panel);
+    p.setColor(QPalette::ButtonText, theme::text);
+    p.setColor(QPalette::Highlight, theme::accent);
+    p.setColor(QPalette::HighlightedText, QColor("#10131a"));
+    p.setColor(QPalette::ToolTipBase, theme::panel);
+    p.setColor(QPalette::ToolTipText, theme::text);
+    p.setColor(QPalette::PlaceholderText, theme::faint);
+    p.setColor(QPalette::Disabled, QPalette::Text, theme::faint);
+    p.setColor(QPalette::Disabled, QPalette::ButtonText, theme::faint);
+    QApplication::setPalette(p);
+}
 
 int main(int argc, char **argv) {
     // Before any Q*Application: the selftest must run with no display.
@@ -706,6 +898,20 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--devices") == 0)
             return listDevices();
+        if (std::strcmp(argv[i], "--render") == 0) {
+            const QString path = (i + 1 < argc) ? QString::fromUtf8(argv[i + 1])
+                                                : QStringLiteral("transcript.png");
+            const int preset = (i + 2 < argc) ? std::atoi(argv[i + 2]) : 0;
+            const int w = (i + 3 < argc) ? std::atoi(argv[i + 3]) : 1180;
+            const int h = (i + 4 < argc) ? std::atoi(argv[i + 4]) : 760;
+            return renderMode(argc, argv, path, preset, w, h);
+        }
+        if (std::strcmp(argv[i], "--configure") == 0) {
+            const int dev = (i + 1 < argc) ? std::atoi(argv[i + 1]) : -1;
+            const QString chs = (i + 2 < argc) ? QString::fromUtf8(argv[i + 2])
+                                               : QStringLiteral("all");
+            return configureMode(argc, argv, dev, chs);
+        }
         if (std::strcmp(argv[i], "--transcribe") == 0) {
             const int dev = (i + 1 < argc) ? std::atoi(argv[i + 1]) : -1;
             const QString chs = (i + 2 < argc) ? QString::fromUtf8(argv[i + 2])
@@ -741,6 +947,7 @@ int main(int argc, char **argv) {
     QApplication::setApplicationName(QStringLiteral("ProdMesh Caption"));
     QApplication::setOrganizationName(QStringLiteral("ProdMesh"));
     QApplication::setStyle(QStringLiteral("Fusion"));
+    applyDarkPalette();
     MainWindow w;
     w.show();
     return app.exec();
