@@ -129,12 +129,9 @@ private:
         });
     }
 
-    static QString backendName() {
-#if defined(PMC_HAVE_APPLE_STT)
-        return QStringLiteral("Apple Speech (on-device)");
-#else
-        return QStringLiteral("none");
-#endif
+    QString backendName() {
+        return m_pipe.backend() ? m_pipe.backend()->displayName()
+                                : QStringLiteral("Not started");
     }
 
     static SttBackendPtr makeBackend() {
@@ -230,7 +227,7 @@ private:
         for (int c : m_pipe.channels())
             m_store.setChannelEpoch(c, now);
 
-        m_api.setInfo(d->name, backendName(), m_pipe.audio().sampleRate());
+        m_api.setInfo(d->name, m_pipe.backend() ? m_pipe.backend()->id() : QStringLiteral("null"), m_pipe.audio().sampleRate());
         startApi();
     }
 
@@ -315,6 +312,10 @@ private:
                 ++running;
 
         QString extra;
+        if (m_pipe.backend() && m_pipe.backend()->id() == QLatin1String("null")) {
+            setStatus(QStringLiteral("Capture only — no transcription engine available"));
+            return;
+        }
         // "Opened but silent" is its own state and has to be said out loud: it
         // is indistinguishable from a working, quiet show until someone tries
         // to caption something.

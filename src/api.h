@@ -27,6 +27,7 @@
 #include <QWebSocketServer>
 
 #include <set>
+#include <map>
 
 #include "channels.h"
 #include "stt.h"
@@ -115,6 +116,7 @@ public:
                       {"state", QString::fromUtf8(sttStateName(st))}};
         if (!detail.isEmpty())
             o.insert("detail", detail);
+        m_states[channel] = o;
         broadcast(o, QStringLiteral("state"), channel);
     }
 
@@ -127,6 +129,11 @@ public:
 
     // Channel roster changed (names, colors, enabled set).
     void publishChannels() {
+        for (auto it = m_states.begin(); it != m_states.end();) {
+            const auto *c = m_channels ? m_channels->byIndex(it->first) : nullptr;
+            if (!c || !c->enabled) it = m_states.erase(it);
+            else ++it;
+        }
         broadcast(channelsJson(), QStringLiteral("state"), -1);
     }
 
@@ -217,6 +224,10 @@ private:
                                 "ping", "speech"}},
                 });
         send(s, channelsJson());
+        for (const auto &entry : m_states) {
+            const auto *c = m_channels ? m_channels->byIndex(entry.first) : nullptr;
+            if (c && c->enabled) send(s, entry.second);
+        }
     }
 
     void onMessage(QWebSocket *s, const QString &msg) {
@@ -277,8 +288,14 @@ private:
             const quint64 since =
                 quint64(o.value(QStringLiteral("since_seq")).toDouble(0));
             bool truncated = false;
-            const auto items = m_store ? m_store->replaySince(since, &truncated)
-                                       : std::vector<Utterance>{};
+            const auto history = m_store ? m_store->replaySince(since, &truncated)
+                                         : std::vector<Utterance>{};
+            std::vector<Utterance> items;
+            for (const auto &u : history)
+                if (wants(c->allChannels, c->channels, c->events,
+                          u.isFinal ? QStringLiteral("final") : QStringLiteral("partial"),
+                          u.channel))
+                    items.push_back(u);
             QJsonObject head{{"type", "replay_begin"},
                              {"since_seq", double(since)},
                              {"count", int(items.size())},
@@ -411,14 +428,14 @@ private:
 public:
     // The delivery rule, factored out so the selftest can exercise it without a
     // socket. `channel < 0` means the message is not channel-specific (roster,
-    // tick) and goes to every subscriber whose event set includes it.
+    // tick) and always reaches subscribers, even a finals-only reader.
     static bool wants(bool allChannels, const std::set<int> &channels,
                       const std::set<QString> &events, const QString &event,
                       int channel) {
-        if (!events.count(event))
-            return false;
         if (channel < 0)
             return true;
+        if (!events.count(event))
+            return false;
         return allChannels || channels.count(channel) > 0;
     }
 
@@ -521,6 +538,7 @@ private:
     QWebSocketServer *m_ws = nullptr;
     Listener *m_listener = nullptr;
     std::vector<Client> m_clients;
+    std::map<int, QJsonObject> m_states;
     const TranscriptStore *m_store = nullptr;
     const ChannelSet *m_channels = nullptr;
     QString m_device, m_backend, m_sessionId;

@@ -20,11 +20,11 @@ public:
         m_health.clear();
         for (int c : channels) {
             SttHealth h;
-            h.state = SttState::Running;
-            h.detail = QStringLiteral("no transcription engine selected");
+            h.state = SttState::Degraded;
+            h.detail = QStringLiteral("capture only — no transcription engine available");
             m_health[c] = h;
             if (onState)
-                onState(c, SttState::Running, h.detail);
+                onState(c, SttState::Degraded, h.detail);
         }
         m_running = true;
         return true;

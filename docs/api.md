@@ -91,8 +91,12 @@ the buffered messages, then `replay_end`. **`truncated: true` means the history
 you asked for has been evicted** — resync from the current state rather than
 assuming you have everything.
 
+Replay uses the current channel/event subscription filter. Its count is the
+number of matching messages; truncation still describes the shared history.
+On connection, the current per-channel engine states follow the roster.
+
 Roster and heartbeat messages (`channels`, `tick`) are not channel-specific and
-reach every subscriber regardless of channel filter, so a client narrowed to one
+reach every subscriber regardless of channel or event filter, so a client narrowed to one
 speaker still learns when the device changes.
 
 ## Trying it

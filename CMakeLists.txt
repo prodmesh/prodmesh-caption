@@ -87,3 +87,11 @@ if(APPLE)
     target_link_libraries(soundcheck PRIVATE
         "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
 endif()
+
+option(PMC_BUILD_CONTRACT_TESTS "Build synthetic socket API fixture" OFF)
+if(PMC_BUILD_CONTRACT_TESTS)
+    qt_add_executable(caption-api-fixture tests/api-fixture.cpp)
+    target_include_directories(caption-api-fixture PRIVATE src)
+    target_compile_definitions(caption-api-fixture PRIVATE APP_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(caption-api-fixture PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::WebSockets)
+endif()
