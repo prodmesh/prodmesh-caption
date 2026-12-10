@@ -1,0 +1,25 @@
+name: private candidate
+# Staged privately only. Running/uploading in GitHub requires separate approval.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: build and audit private candidate
+        run: bash tools/package-private-macos.sh
+      - name: exercise the real socket API with synthetic input
+        run: |
+          cmake -B build-contract -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix qt)" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DPMC_BUILD_CONTRACT_TESTS=ON
+          cmake --build build-contract --target caption-api-fixture
+          node tests/api-contract.mjs ./build-contract/caption-api-fixture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caption-private-macos26-arm64
+          path: private-artifacts/
+          if-no-files-found: error

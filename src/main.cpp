@@ -445,6 +445,8 @@ static int apiSelftest() {
     checkb(!CaptionApi::wants(true, {}, ef, QStringLiteral("speech"), 1),
            "speech is opt-in");
 
+    checkb(CaptionApi::wants(false, {3}, ef, QStringLiteral("state"), -1),
+           "finals-only readers still receive heartbeat and roster");
     // Message shapes. A client parses these by key, so the keys are contract.
     ChannelSet cs;
     cs.resize(4);
